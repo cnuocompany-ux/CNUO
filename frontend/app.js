@@ -846,8 +846,7 @@ async function renderStore(id, tab = "sale", msg = "") {
       ${(() => {
         const lh = d.lastHandover || null;
         const since = lh ? lh.date : "0000";
-        const sold = d.sales.filter((s) => s.date > since).reduce((a, s) => a + s.amount, 0)
-          + (d.debtsPaid || []).filter((x) => (x.paidDate || "") > since).reduce((a, x) => a + x.amount, 0);
+        const sold = d.sales.filter((s) => s.date > since).reduce((a, s) => a + s.amount, 0);
         const exp = (d.expenses || []).filter((e) => e.date > since).reduce((a, e) => a + e.amount, 0);
         const holding = Math.round((sold - exp) * 100) / 100;
         return `<div class="card" style="padding:10px 14px;margin:0 0 10px 0;background:${holding > 0 ? "#fff8e1" : "#e8f5e9"}">
@@ -970,26 +969,23 @@ async function renderStore(id, tab = "sale", msg = "") {
         <label>Note - what did they take? (optional)</label><input id="dbNote" placeholder="e.g. 2 yards ankara" />
         <button class="btn btn-primary btn-block" onclick="doAddDebt('${id}')">🧾 Record debt</button>
         <hr style="margin:14px 0">
-        ${(d.debts || []).length === 0 ? "<p>No unpaid debts. ✅</p>" : `
+        <p class="small">Debts never change what staff are holding. Every debt stays here with its status.</p>
+        ${(() => {
+          const all = [...(d.debts || []), ...(d.debtsPaid || [])]; // unpaid first
+          return all.length === 0 ? "<p>No debts yet. ✅</p>" : `
         <div style="overflow-x:auto"><table>
-          <tr><th>Customer</th><th>Amount</th><th>Note</th><th>Date</th><th>By</th><th></th></tr>
-          ${d.debts.map((x) => `<tr>
+          <tr><th>Customer</th><th>Amount</th><th>Status</th><th>Note</th><th>Recorded</th><th></th></tr>
+          ${all.map((x) => `<tr>
             <td><b>${esc(x.customer)}</b></td><td>${money(x.amount)}</td>
+            <td>${x.paid ? `<span class="badge badge-ok">PAID</span><div class="small">${x.paidDate ? smartDateTime(x.paidDate) : "—"} by ${esc(x.paidBy || "—")}</div>`
+              : `<span class="badge badge-fin">UNPAID</span>`}</td>
             <td class="small">${esc(x.note || "—")}</td>
-            <td class="small">${smartDateTime(x.date)}</td><td>${esc(x.worker || "—")}</td>
-            <td><button class="btn btn-green" onclick="doPayDebt('${id}','${x.id}')">✅ Paid</button>
+            <td class="small">${smartDateTime(x.date)} by ${esc(x.worker || "—")}</td>
+            <td>${x.paid ? "" : `<button class="btn btn-green" onclick="doPayDebt('${id}','${x.id}')">✅ Paid</button>`}
             ${d.isOwner ? `<button class="btn btn-red" onclick="doDeleteDebt('${id}','${x.id}')">✕</button>` : ""}</td>
           </tr>`).join("")}
-        </table></div>`}
-        ${d.isOwner && (d.debtsPaid || []).length ? `<hr style="margin:14px 0"><p class="small"><b>Paid debts (recent):</b></p>
-        <div style="overflow-x:auto"><table>
-          <tr><th>Customer</th><th>Amount</th><th>Paid on</th><th></th></tr>
-          ${d.debtsPaid.slice(0, 20).map((x) => `<tr>
-            <td>${esc(x.customer)}</td><td>${money(x.amount)}</td>
-            <td class="small">${x.paidDate ? smartDateTime(x.paidDate) : "—"} by ${esc(x.paidBy || "—")}</td>
-            <td><button class="btn btn-red" onclick="doDeleteDebt('${id}','${x.id}')">✕</button></td>
-          </tr>`).join("")}
-        </table></div>` : ""}
+        </table></div>`;
+        })()}
       </div></div>
 
       <div class="section ${tab === "close" ? "active" : ""}"><div class="card">

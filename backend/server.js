@@ -342,7 +342,7 @@ app.get("/api/stores/:id", (req, res) => {
   // ===== DEBTS / EXPENSES / CLOSING =====
   const debts = s.debts || [];
   const unpaid = debts.filter((d) => !d.paid).sort((a, b) => b.date.localeCompare(a.date));
-  const paidDebts = isOwner ? debts.filter((d) => d.paid).sort((a, b) => (b.paidDate || "").localeCompare(a.paidDate || "")) : [];
+  const paidDebts = debts.filter((d) => d.paid).sort((a, b) => (b.paidDate || "").localeCompare(a.paidDate || ""));
   const owedTotal = round2(unpaid.reduce((a, d) => a + d.amount, 0));
   const expenses = s.expenses || [];
   const expensesTotal = round2(expenses.reduce((a, x) => a + x.amount, 0));
@@ -359,7 +359,6 @@ app.get("/api/stores/:id", (req, res) => {
   const posCashOut = round2((s.pos || []).filter((x) => x.type === "WITHDRAW").reduce((a, x) => a + x.amount, 0));
   const posBankIn = round2((s.pos || []).filter((x) => x.type === "WITHDRAW").reduce((a, x) => a + x.total, 0));
   const posBankOut = round2((s.pos || []).filter((x) => x.type === "TRANSFER").reduce((a, x) => a + x.amount, 0));
-  const debtsPaidTotal = round2((s.debts || []).filter((d) => d.paid).reduce((a, d) => a + d.amount, 0));
   const handovers = (s.handovers || []).slice().reverse();
   const handoversTotal = round2((s.handovers || []).reduce((a, h) => a + h.amount, 0));
   const lastHandover = (s.handovers || []).slice(-1)[0] || null;
@@ -368,7 +367,7 @@ app.get("/api/stores/:id", (req, res) => {
   // Drawer: opening + cash sales + debt repayments + POS transfer cash in - POS withdraw cash out - expenses - goods - handovers
   // Goods purchases are NOT subtracted: where the money came from is the owner's business.
   // Money position tracks only real cash movements: sales, repayments, POS, expenses, handovers.
-  const drawerCash = openingCash === null ? null : round2(openingCash + totalIn + debtsPaidTotal + posCashIn - posCashOut - expensesTotal - handoversTotal);
+  const drawerCash = openingCash === null ? null : round2(openingCash + totalIn + posCashIn - posCashOut - expensesTotal - handoversTotal);
   // Bank/POS: opening + withdraw money in - transfer money out
   const bankCash = openingBank === null ? null : round2(openingBank + posBankIn - posBankOut);
   const grandTotal = (drawerCash === null || bankCash === null) ? null : round2(drawerCash + bankCash);
@@ -384,7 +383,7 @@ app.get("/api/stores/:id", (req, res) => {
     photosAt: s.photosAt || 0,
     cashOpening: openingCash, cashNow: grandTotal, openingCash, openingBank,
     drawerCash, bankCash, grandTotal, handovers, lastHandover, staffPossession,
-    cashInTotal: round2(totalIn + debtsPaidTotal + posCashIn),
+    cashInTotal: round2(totalIn + posCashIn),
     cashOutTotal: round2(expensesTotal + posCashOut + handoversTotal),
     posCashNet: round2(posCashIn - posCashOut),
     isOwner, products: isOwner ? products : products.map(staffProduct),
@@ -849,7 +848,6 @@ app.put("/api/stores/:id/calibrate", ownerAuth, async (req, res) => {
   const now = nowISO();
   const before = (arr, val) => round2((arr || []).filter((x) => (x.date || "") <= now).reduce((a, x) => a + val(x), 0));
   const salesB = before(s.sales, (x) => x.amount);
-  const repayB = before((s.debts || []).filter((d) => d.paid), (x) => x.amount);
   const posCashInB = before((s.pos || []).filter((x) => x.type === "TRANSFER"), (x) => x.total);
   const posCashOutB = before((s.pos || []).filter((x) => x.type === "WITHDRAW"), (x) => x.amount);
   const expB = before(s.expenses, (x) => x.amount);
@@ -858,7 +856,7 @@ app.put("/api/stores/:id/calibrate", ownerAuth, async (req, res) => {
   for (const p of s.products || []) for (const b of (p.purchases || [])) if ((b.date || "") <= now) spentB += (b.qty || 0) * (b.costPrice || 0);
   const bankInB = before((s.pos || []).filter((x) => x.type === "WITHDRAW"), (x) => x.total);
   const bankOutB = before((s.pos || []).filter((x) => x.type === "TRANSFER"), (x) => x.amount);
-  s.openingCash = round2(cash - (salesB + repayB + posCashInB - posCashOutB - expB - spentB - hoB));
+  s.openingCash = round2(cash - (salesB + posCashInB - posCashOutB - expB - spentB - hoB));
   s.openingBank = round2(bank - (bankInB - bankOutB));
   s.cashOpening = round2(s.openingCash + s.openingBank);
   s.calibratedAt = now;
