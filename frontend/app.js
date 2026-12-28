@@ -2,7 +2,10 @@
 // v25: instant product adding (phone-side photo shrink + queue + clear form)
 // v21: OFFLINE OUTBOX — save sales/debts on phone when no network, auto-send when back
 // v19: comma-numbers fix (10,000) + voice assistant AMARA + picker + halves + corrections
-let API = localStorage.getItem("apiUrl") || "https://cnuo-production.up.railway.app";
+const RAILWAY_API = "https://cnuo-production.up.railway.app";
+// Phones set up with the old Render address move to Railway automatically.
+if (/onrender\.com/i.test(localStorage.getItem("apiUrl") || "")) localStorage.removeItem("apiUrl");
+let API = localStorage.getItem("apiUrl") || RAILWAY_API;
 let ownerToken = localStorage.getItem("ownerToken") || "";
 let storeToken = localStorage.getItem("storeToken") || "";
 let storeId = localStorage.getItem("storeId") || "";
