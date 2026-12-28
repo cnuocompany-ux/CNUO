@@ -23,7 +23,8 @@ async function usable(base) {
     const { r, data } = await timedFetch(base + "/api/rev", {}, 8000);
     const known = localStorage.getItem("cnuo_db");
     // a server connected to a different (or empty) database must never be used
-    ok = r.ok && !!data.db && (base === BACKENDS[0] || !known || known === data.db);
+    // (and a backup server still running an older version is skipped)
+    ok = r.ok && !!data.db && (base === BACKENDS[0] || (data.v >= 2 && (!known || known === data.db)));
     if (ok && (base === BACKENDS[0] || !known)) localStorage.setItem("cnuo_db", data.db);
   } catch (e) {}
   health[base] = { ok, at: Date.now() };
@@ -66,6 +67,9 @@ function writeOutbox(list) {
 const changeItem = (rid, change) => writeOutbox(readOutbox().map((x) => (x.rid === rid ? { ...x, ...change } : x)));
 const removeItem = (rid) => writeOutbox(readOutbox().filter((x) => x.rid !== rid));
 const isNetError = (e) => !!(e && e.net);
+// which login made an entry: it is only ever sent under that login (or the owner's)
+const currentUser = () => (storeToken ? localStorage.getItem("cnuo_user") || "" : ownerToken ? "owner" : "");
+const tokens = () => ({ o: ownerToken, s: storeToken });
 const waiting = {};   // rid -> the screen that is waiting for the answer
 const recent = {};    // same entry tapped twice -> one record
 let flushing = null;
@@ -74,7 +78,7 @@ let justQueued = false;
 function write(path, method, body) {
   const key = method + " " + path + " " + (body || "");
   if (recent[key]) return recent[key];
-  const item = { rid: newId(), path, method, body, at: Date.now() };
+  const item = { rid: newId(), path, method, body, at: Date.now(), user: currentUser(), auth: tokens() };
   const result = new Promise((resolve, reject) => { waiting[item.rid] = { resolve, reject }; });
   recent[key] = result;
   result.then(() => setTimeout(() => delete recent[key], 3000), () => delete recent[key]);
@@ -100,7 +104,12 @@ async function flush() {
     tried.add(item.rid);
     const who = waiting[item.rid];
     try {
-      const data = await send(item.path, { method: item.method, body: item.body,
+      let auth = item.auth;
+      if (item.needsLogin) {
+        if (currentUser() && currentUser() === item.user) auth = tokens();
+        else if (ownerToken) auth = { o: ownerToken, s: "" };
+      }
+      const data = await send(item.path, { method: item.method, body: item.body, auth,
         headers: { "x-request-id": item.rid, "x-recorded-at": new Date(item.at).toISOString() } });
       removeItem(item.rid);
       if (who) { delete waiting[item.rid]; who.resolve(data); } else sentLater++;
@@ -423,7 +432,7 @@ const smartDate = (iso) => {
 const smartTime = (iso) => new Date(iso).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
 const smartDateTime = (iso) => smartDate(iso) + " " + smartTime(iso);
 const dayDate = (iso) => new Date(iso).toLocaleDateString();
-const sellerName = (id) => localStorage.getItem("seller_" + id) || "";
+const sellerName = (id) => (ownerToken && !storeToken ? "Owner" : localStorage.getItem("seller_" + id) || "");
 const val = (x) => ((document.getElementById(x) || {}).value ?? "");
 
 const purchaseLine = (p) => (p.purchases || [])
@@ -433,19 +442,32 @@ const purchaseLine = (p) => (p.purchases || [])
 function api(path, opts = {}) {
   const method = opts.method || "GET";
   if (method === "GET" || /\/login$/.test(path)) return send(path, opts);
+  // passwords and account changes are never stored on the phone: they need a connection
+  let b = {}; try { b = JSON.parse(opts.body || "{}"); } catch (e) {}
+  if (b.password || b.newPassword || /\/staff|deleted-stores/.test(path)) return direct(path, method, opts.body);
   return write(path, method, opts.body);
+}
+function direct(path, method, body) {
+  const key = method + " " + path + " " + (body || "");
+  if (!recent[key]) {
+    recent[key] = send(path, { method, body, headers: { "x-request-id": newId() } })
+      .catch((e) => { if (e.net) throw new Error("No network. This needs a connection — try again when it returns."); throw e; })
+      .finally(() => delete recent[key]);
+  }
+  return recent[key];
 }
 async function send(path, opts = {}) {
   const headers = { "Content-Type": "application/json", ...opts.headers };
-  if (ownerToken) headers["x-owner-token"] = ownerToken;
-  if (storeToken) headers["x-store-token"] = storeToken;
+  const { auth = tokens(), ...rest } = opts;
+  if (auth.o) headers["x-owner-token"] = auth.o;
+  if (auth.s) headers["x-store-token"] = auth.s;
   const ms = opts.method && opts.method !== "GET" ? 30000 : 15000;
   let failure = Object.assign(new Error("No network"), { net: true });
   // re-sending a write to the other server is safe: its id is recorded once in the shared database
   for (const base of BACKENDS) {
     if (!(await usable(base))) continue;
     try {
-      const { r, data } = await timedFetch(base + path, { ...opts, headers }, ms);
+      const { r, data } = await timedFetch(base + path, { ...rest, headers }, ms);
       if (r.ok) return data;
       const net = r.status >= 500 || r.status === 408;
       failure = Object.assign(new Error(data.error || "Something went wrong"), { status: r.status, net: net || (r.status === 429 && !/\/login$/.test(path)) });
@@ -648,16 +670,19 @@ async function renderHome(msg = "") {
       <div>
         ${ownerToken ? `<button class="btn btn-primary" onclick="renderReport()">📰 Report</button>
         <button class="btn btn-green" onclick="showAddStore()">+ Add Store</button>
+        <button class="btn btn-gray" onclick="renderSafety()">🛡 Backups</button>
         <button class="btn btn-gray" onclick="logoutOwner()">Owner logout</button>`
         : `<button class="btn btn-gray" onclick="showOwnerLogin()">Owner login</button>`}
       </div></div>
     <div class="container">
       ${msg ? `<div class="msg msg-ok">${esc(msg)}</div>` : ""}
       <div id="homeMain">
-        <p class="small">Click a store and enter its password to open it.</p>
+        ${ownerToken && Date.now() - Number(localStorage.getItem("cnuo_lastBackup") || 0) > 7 * 86400000
+          ? `<div class="msg msg-error">💾 Keep your own copy of the records: open 🛡 Backups and download one this week.</div>` : ""}
+        <p class="small">${ownerToken ? "Click a store to open it." : "Click a store and log in to open it."}</p>
         <div class="store-grid">
           ${stores.map((s) => `
-            <div class="store-card" style="background:${esc(s.color)}" onclick="openStore('${s.id}', '${esc(s.name)}')">
+            <div class="store-card" style="background:${esc(s.color)}" onclick="openStore('${s.id}')">
               <h3>${esc(s.name)}</h3>
               <small>${esc(s.registeredName || "")}</small><br><br>
               <small>🔒 Staff & owner only</small>
@@ -691,9 +716,15 @@ async function doOwnerLogin() {
     }
     ownerToken = r.token; localStorage.setItem("ownerToken", ownerToken);
     renderHome();
+    syncOutbox();
   } catch (e) { document.getElementById("ofMsg").innerHTML = `<div class="msg msg-error">${esc(e.message)}</div>`; }
 }
-function logoutOwner() { ownerToken = ""; localStorage.removeItem("ownerToken"); renderHome(); }
+function forgetCache(id) { delete storeCache[id]; localStorage.removeItem("cnuo_cache_" + id); }
+function logoutOwner() {
+  ownerToken = ""; localStorage.removeItem("ownerToken");
+  Object.keys(storeCache).forEach(forgetCache); // owner figures must not stay on this phone
+  clearStoreLogin(); renderHome();
+}
 
 const COLORS = ["#1F4E79", "#c62828", "#2e7d32", "#6a1b9a", "#e65100", "#00695c"];
 function showAddStore() {
@@ -705,7 +736,7 @@ function showAddStore() {
     <label>Store name</label><input id="asName" placeholder="e.g. Oil Store" />
     <label>Registered name (optional)</label><input id="asReg" placeholder="e.g. Chidi Enterprises" />
     <label>Password for this store (give ONLY to the worker there)</label>
-    <input id="asPass" type="text" placeholder="e.g. oil123" />
+    <input id="asPass" type="text" placeholder="at least 6 characters" />
     <label>Store color / design</label>
     <div class="color-row">${COLORS.map((c) =>
       `<div class="color-dot ${c === selectedColor ? "sel" : ""}" style="background:${c}" onclick="pickColor('${c}')"></div>`).join("")}</div>
@@ -724,13 +755,20 @@ async function doAddStore() {
 }
 
 // ================= STORE LOGIN + DASHBOARD =================
-async function openStore(id, name) {
+async function openStore(id) {
+  let name = "this store";
+  try { name = JSON.parse(localStorage.getItem("cnuo_stores")).find((s) => s.id === id).name; } catch (e) {}
+  if (ownerToken) { // the owner needs no store password
+    storeToken = ""; localStorage.removeItem("storeToken");
+    storeId = id; localStorage.setItem("storeId", id);
+    return renderStore(id);
+  }
   if (storeId === id && storeToken) return renderStore(id);
   storeId = id; localStorage.setItem("storeId", id);
   app.innerHTML = `<div class="topbar"><h1>🔒 ${esc(name)}</h1>
       <button class="btn btn-gray" onclick="clearStoreLogin(); renderHome()">← All stores</button></div>
     <div class="container"><div class="card">
-      <h2>Enter store password</h2>
+      <h2>Log in</h2>
       <div id="slMsg"></div>
       <label>Your name (REQUIRED — who is selling today)</label>
       <input id="slName" placeholder="e.g. Ada" value="${esc(sellerName(id))}" />
@@ -749,13 +787,14 @@ async function doStoreLogin(id) {
   }
   try {
     const r = await api(`/api/stores/${id}/login`, { method: "POST",
-      body: JSON.stringify({ password: val("slPass") }) });
+      body: JSON.stringify({ name: nm, password: val("slPass") }) });
     storeToken = r.token; localStorage.setItem("storeToken", storeToken);
-    localStorage.setItem("seller_" + id, nm);
+    localStorage.setItem("seller_" + id, r.name || nm);
+    localStorage.setItem("cnuo_user", id + ":" + (r.name || nm).toLowerCase());
     renderStore(id);
   } catch (e) { document.getElementById("slMsg").innerHTML = `<div class="msg msg-error">${esc(e.message)}</div>`; }
 }
-function clearStoreLogin() { storeToken = ""; storeId = "";
+function clearStoreLogin() { if (storeId) forgetCache(storeId); storeToken = ""; storeId = "";
   localStorage.removeItem("storeToken"); localStorage.removeItem("storeId");
   clearInterval(refreshTimer); }
 
@@ -773,7 +812,11 @@ async function renderStore(id, tab = "sale", msg = "") {
   } catch (e) {
     if (isNetError(e) && storeCache[id]) { d = storeCache[id]; offline = true; }
     else if (isNetError(e)) { app.innerHTML = `<div class="container"><div class="card"><p>📶 No network. Connect once to open this store.</p><button class="btn btn-primary btn-block" onclick="renderStore('${id}')">Try again</button></div></div>`; return; }
-    else { clearStoreLogin(); return openStore(id, "this store"); }
+    else {
+      if (e.status === 401) { ownerToken = ""; localStorage.removeItem("ownerToken"); }
+      clearStoreLogin();
+      return e.status === 401 ? openStore(id) : renderHome(e.message);
+    }
   }
   if (editingProduct && !d.products.find((p) => p.id === editingProduct)) editingProduct = null;
 
@@ -1178,16 +1221,29 @@ async function renderStore(id, tab = "sale", msg = "") {
         <label>Registered name</label><input id="setReg" value="${esc(d.registeredName)}" />
         <label>Low-stock alert level</label>
         <input id="setLow" type="number" min="0" step="0.5" value="${d.lowStock}" />
-        <label>NEW store password — kicks out the old worker</label>
-        <input id="setPass" type="text" placeholder="leave empty to keep current password" />
+        ${(d.staff || []).length ? `<input id="setPass" type="hidden" value="" />` : `
+        <label>NEW store password (at least 6) — kicks out the old worker</label>
+        <input id="setPass" type="password" autocomplete="new-password" placeholder="leave empty to keep current password" />`}
         <button class="btn btn-primary btn-block" onclick="doUpdateStore('${id}')">💾 Save settings</button>
         <hr style="margin:16px 0">
+        <h2>👥 Staff logins</h2>
+        <p class="small">Each person logs in with their own name and password, and everything they record carries their name. After you add the first one, the shared store password stops working.</p>
+        ${(d.staff || []).map((m) => `<div style="display:flex;justify-content:space-between;align-items:center;margin:6px 0">
+          <b>${esc(m.name)}</b><button class="btn btn-red" onclick="doRemoveStaff('${id}','${m.id}')">Remove</button></div>`).join("")}
+        <label>Staff name</label><input id="stName" autocomplete="off" placeholder="e.g. Ada" />
+        <label>Their password (at least 6). Type an existing name to reset it.</label>
+        <input id="stPass" type="password" autocomplete="new-password" />
+        <button class="btn btn-primary btn-block" onclick="doAddStaff('${id}')">➕ Save staff login</button>
+        <hr style="margin:16px 0">
         <label>Owner password (main password)</label>
-        <input id="setOwnerPass" type="text" placeholder="new owner password" />
+        <input id="setOwnerPass" type="password" autocomplete="new-password" placeholder="new owner password (at least 8)" />
         <button class="btn btn-gray btn-block" onclick="doChangeOwnerPass()">Change owner password</button>
         <hr style="margin:16px 0">
         <button class="btn btn-green btn-block" onclick="doBackup()">💾 DOWNLOAD ALL MY DATA (backup)</button>
         <hr style="margin:16px 0">
+        <h2>Delete this store</h2>
+        <label>Type the store name to confirm</label><input id="delName" autocomplete="off" />
+        <label>Your owner password</label><input id="delPass" type="password" />
         <button class="btn btn-red btn-block" onclick="doDeleteStore('${id}')">🗑️ DELETE this store</button>
       </div></div>` : ""}
     </div>`;
@@ -1636,17 +1692,71 @@ async function doUpdateStore(id) {
   } catch (e) { document.getElementById("setMsg").innerHTML = `<div class="msg msg-error">${esc(e.message)}</div>`; }
 }
 
-// ---------- BACKUP ----------
+// ---------- STAFF, DELETE, BACKUPS ----------
+function setMessage(text, cls) {
+  const box = document.getElementById("setMsg");
+  if (box) { box.innerHTML = `<div class="msg ${cls}">${esc(text)}</div>`; box.scrollIntoView({ block: "center" }); }
+}
+async function doAddStaff(id) {
+  try {
+    await api(`/api/stores/${id}/staff`, { method: "POST", body: JSON.stringify({ name: val("stName"), password: val("stPass") }) });
+    renderStore(id, "settings", "Staff login saved ✅");
+  } catch (e) { setMessage(e.message, "msg-error"); }
+}
+async function doRemoveStaff(id, staffId) {
+  if (!confirm("Remove this staff login? They are logged out immediately.")) return;
+  try { await api(`/api/stores/${id}/staff/${staffId}`, { method: "DELETE" }); renderStore(id, "settings", "Staff login removed ✅"); }
+  catch (e) { setMessage(e.message, "msg-error"); }
+}
+async function doDeleteStore(id) {
+  const name = (storeCache[id] || {}).name || "";
+  if (val("delName").trim().toLowerCase() !== name.trim().toLowerCase()) return setMessage("The store name does not match. Nothing was deleted.", "msg-error");
+  if (!val("delPass")) return setMessage("Type your owner password. Nothing was deleted.", "msg-error");
+  if (!confirm("Delete " + name + "? You can restore it from 🛡 Backups.")) return;
+  try {
+    await api(`/api/stores/${id}`, { method: "DELETE", body: JSON.stringify({ password: val("delPass") }) });
+    clearStoreLogin(); renderHome("Store deleted. You can restore it from 🛡 Backups.");
+  } catch (e) { setMessage(e.message, "msg-error"); }
+}
+function saveFile(data, name) {
+  const a = document.createElement("a");
+  a.href = URL.createObjectURL(new Blob([JSON.stringify(data, null, 2)], { type: "application/json" }));
+  a.download = name;
+  document.body.appendChild(a); a.click(); a.remove();
+  localStorage.setItem("cnuo_lastBackup", String(Date.now()));
+}
 async function doBackup() {
   try {
-    const data = await api("/api/export");
-    const blob = new Blob([JSON.stringify(data, null, 2)], { type: "application/json" });
-    const a = document.createElement("a");
-    a.href = URL.createObjectURL(blob);
-    a.download = "my-stores-backup-" + new Date().toISOString().slice(0, 10) + ".json";
-    document.body.appendChild(a); a.click(); a.remove();
+    saveFile(await api("/api/export"), "my-stores-backup-" + new Date().toISOString().slice(0, 10) + ".json");
     alert("Backup downloaded ✅ Keep this file safe.");
   } catch (e) { alert(e.message); }
+}
+async function downloadDay(day) {
+  try { saveFile(await api("/api/backups/" + day), "my-stores-backup-" + day + ".json"); }
+  catch (e) { alert(e.message); }
+}
+async function renderSafety(msg = "") {
+  let days, deleted;
+  try { [days, deleted] = await Promise.all([api("/api/backups"), api("/api/deleted-stores")]); }
+  catch (e) { return renderHome(e.message); }
+  app.innerHTML = `<div class="topbar"><h1>🛡 Backups</h1><button class="btn btn-gray" onclick="renderHome()">← My Stores</button></div>
+    <div class="container">
+      ${msg ? `<div class="msg msg-ok">${esc(msg)}</div>` : ""}
+      <div class="card"><h2>Your own copy</h2>
+        <p class="small">A file on your phone stays safe even if the database is lost. Download one every week.</p>
+        <button class="btn btn-green btn-block" onclick="doBackup()">💾 Download everything now</button></div>
+      <div class="card"><h2>Automatic daily backups</h2>
+        <p class="small">Kept for 14 days inside the same database.</p>
+        ${days.length ? days.map((x) => `<div style="display:flex;justify-content:space-between;align-items:center;margin:6px 0">
+          <b>${esc(x)}</b><button class="btn btn-gray" onclick="downloadDay('${esc(x)}')">Download</button></div>`).join("") : "<p>The first one is made today.</p>"}</div>
+      <div class="card"><h2>Deleted stores</h2>
+        ${deleted.length ? deleted.map((x) => `<div style="display:flex;justify-content:space-between;align-items:center;margin:6px 0">
+          <b>${esc(x.name)}</b><button class="btn btn-primary" onclick="doRestore('${esc(x.id)}')">Restore</button></div>`).join("") : "<p>None.</p>"}</div>
+    </div>`;
+}
+async function doRestore(id) {
+  try { await api(`/api/deleted-stores/${id}/restore`, { method: "POST" }); renderSafety("Store restored ✅"); }
+  catch (e) { alert(e.message); }
 }
 
 // ---------- NOTES / CUSTOMERS / OWNER REPORT ----------

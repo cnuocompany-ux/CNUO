@@ -1,5 +1,5 @@
 // Service worker: makes the website installable like a real app + works offline
-const CACHE = "cnuo-stores-v2";
+const CACHE = "cnuo-stores-v3";
 
 self.addEventListener("install", (e) => {
   e.waitUntil(caches.open(CACHE).then((c) => c.addAll([

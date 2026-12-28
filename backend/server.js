@@ -101,7 +101,20 @@ async function connectMongo() {
   } catch (e) { console.error("MongoDB connection error:", e.message); }
 }
 
-const hash = (s) => crypto.createHash("sha256").update(String(s)).digest("hex");
+const hash = (s) => crypto.createHash("sha256").update(String(s)).digest("hex"); // old format, still accepted
+// salted, deliberately slow password storage
+function hashPass(p) {
+  const salt = crypto.randomBytes(16).toString("hex");
+  return "s2$" + salt + "$" + crypto.scryptSync(String(p), salt, 32).toString("hex");
+}
+function samePass(p, stored) {
+  if (!stored) return false;
+  const [kind, salt, key] = stored.split("$");
+  const got = kind === "s2" ? crypto.scryptSync(String(p), salt, 32).toString("hex") : hash(p);
+  const want = kind === "s2" ? key : stored;
+  return got.length === want.length && crypto.timingSafeEqual(Buffer.from(got), Buffer.from(want));
+}
+const isOldHash = (stored) => !String(stored).startsWith("s2$");
 const uid = () => crypto.randomBytes(8).toString("hex");
 const round2 = (x) => Math.round(Number(x || 0) * 100) / 100;
 
@@ -207,6 +220,30 @@ async function saveDB() {
   }
 }
 
+// ---------- DAILY BACKUP: one copy of every store per day, last 14 days ----------
+const BACKUP_DAYS = 14;
+const backupCol = () => mongoClient.db("mystores").collection("backups");
+async function dailyBackup() {
+  if (!mongoCol) return;
+  const release = await localLock();
+  let releaseDb;
+  try {
+    const day = new Date().toISOString().slice(0, 10);
+    if (await backupCol().findOne({ _id: "done:" + day })) return;
+    releaseDb = await dbLock();
+    await refresh();
+    for (const s of db.stores) {
+      const { done, ...data } = s;
+      await backupCol().updateOne({ _id: day + ":" + s.id }, { $setOnInsert: { day, data } }, { upsert: true });
+    }
+    await backupCol().updateOne({ _id: "done:" + day }, { $setOnInsert: { day, marker: true } }, { upsert: true });
+    const days = (await backupCol().find({ marker: true }).project({ day: 1 }).toArray()).map((x) => x.day).sort().reverse();
+    if (days.length > BACKUP_DAYS) await backupCol().deleteMany({ day: { $lte: days[BACKUP_DAYS] } });
+    console.log("Daily backup saved:", day);
+  } catch (e) { console.error("Backup failed:", e.message); }
+  finally { if (releaseDb) await releaseDb(); release(); }
+}
+
 async function deleteStoreDoc(id) {
   if (!mongoCol) return;
   try { await mongoCol.deleteOne({ _id: "store:" + id }); } catch (e) {}
@@ -235,13 +272,27 @@ function makeToken(kind, id, pass) {
 function readToken(token, kind) {
   const [k, id, exp, sig] = String(token || "").split(".");
   if (k !== kind || !(Number(exp) > Date.now())) return null;
-  const pass = kind === "owner" ? db.ownerPassword : (db.stores.find((s) => s.id === id) || {}).password;
+  let pass = db.ownerPassword;
+  if (kind !== "owner") {
+    const [sid, staffId] = String(id).split(":");
+    const s = db.stores.find((x) => x.id === sid) || {};
+    pass = kind === "store" ? s.password : ((s.staff || []).find((m) => m.id === staffId) || {}).password;
+  }
   if (!pass) return null;
   const good = Buffer.from(signature(k, id, exp, pass)), got = Buffer.from(sig || "");
   return good.length === got.length && crypto.timingSafeEqual(good, got) ? id : null;
 }
 const isOwnerToken = (t) => readToken(t, "owner") !== null;
-const storeOfToken = (t) => readToken(t, "store");
+// who a shop-floor login belongs to: a named staff account, or the shared store password
+function session(t) {
+  const shared = readToken(t, "store");
+  if (shared) return { storeId: shared };
+  const staff = readToken(t, "staff");
+  if (!staff) return null;
+  const [storeId, staffId] = staff.split(":");
+  return { storeId, name: db.stores.find((s) => s.id === storeId).staff.find((m) => m.id === staffId).name };
+}
+const storeOfToken = (t) => (session(t) || {}).storeId || null;
 
 // slow down password guessing
 const failures = new Map();
@@ -264,11 +315,17 @@ function ownerAuth(req, res, next) {
   res.status(401).json({ error: "Owner login required" });
 }
 function storeAuth(req, res, next) {
-  const sid = storeOfToken(req.headers["x-store-token"]);
+  const who = session(req.headers["x-store-token"]);
+  const store = db.stores.find((s) => s.id === req.params.id);
+  req.body = req.body || {};
   // the login must be for the store named in the address, never just any store
-  const store = sid && sid === req.params.id && db.stores.find((s) => s.id === sid);
-  if (store) { req.store = store; return next(); }
-  res.status(401).json({ error: "Please log in to this store again" });
+  if (store && who && who.storeId === store.id) {
+    if (who.name) req.body.worker = who.name; // nobody can record under another name
+  } else if (store && isOwnerToken(req.headers["x-owner-token"])) {
+    req.body.worker = String(req.body.worker || "").trim() || "Owner";
+  } else return res.status(401).json({ error: "Please log in to this store again" });
+  req.store = store;
+  next();
 }
 function ownerOnly(req, res, next) {
   const s = getStore(req.params.id);
@@ -291,15 +348,19 @@ function withCalc(store) {
 // ---------- OWNER AUTH ----------
 app.post("/api/owner/login", async (req, res) => {
   if (tooManyTries(req, res, "owner")) return;
-  if (hash(req.body.password || "") !== db.ownerPassword) {
+  const password = String(req.body.password || "");
+  if (!samePass(password, db.ownerPassword)) {
     wrongTry(req, "owner");
     return res.status(401).json({ error: "Wrong owner password" });
   }
   // the factory password is public: it must be replaced before it opens anything
-  if (db.ownerPassword === hash("owner123")) {
+  if (password === "owner123") {
     const next = String(req.body.newPassword || "");
     if (next.length < 8 || next === "owner123") return res.json({ mustChange: true });
-    db.ownerPassword = hash(next);
+    db.ownerPassword = hashPass(next);
+    await saveDB();
+  } else if (isOldHash(db.ownerPassword)) {
+    db.ownerPassword = hashPass(password);
     await saveDB();
   }
   res.json({ token: makeToken("owner", "owner", db.ownerPassword) });
@@ -308,18 +369,34 @@ app.post("/api/owner/login", async (req, res) => {
 app.post("/api/owner/password", ownerAuth, async (req, res) => {
   const next = String(req.body.newPassword || "");
   if (next.length < 8 || next === "owner123") return res.status(400).json({ error: "Use at least 8 characters." });
-  db.ownerPassword = hash(next);
+  db.ownerPassword = hashPass(next);
   await saveDB();
   res.json({ ok: true, token: makeToken("owner", "owner", db.ownerPassword) });
 });
 
-app.get("/api/export", ownerAuth, (req, res) => { const { secret, ...data } = db; res.json(data); });
+// downloads never contain passwords
+const publicStore = ({ password, staff, done, ...s }) => ({ ...s, staff: (staff || []).map(({ id, name }) => ({ id, name })) });
+app.get("/api/export", ownerAuth, (req, res) =>
+  res.json({ lowStockDefault: db.lowStockDefault, stores: db.stores.map(publicStore) }));
+
+app.get("/api/backups", ownerAuth, async (req, res) => {
+  if (!mongoCol) return res.json([]);
+  try { res.json((await backupCol().find({ marker: true }).toArray()).map((x) => x.day).sort().reverse()); }
+  catch (e) { res.status(503).json({ error: "Backups are not reachable right now." }); }
+});
+app.get("/api/backups/:day", ownerAuth, async (req, res) => {
+  if (!mongoCol) return res.status(404).json({ error: "No backup" });
+  try {
+    const docs = await backupCol().find({ day: req.params.day, marker: { $ne: true } }).toArray();
+    res.json({ day: req.params.day, stores: docs.map((d) => publicStore(d.data)) });
+  } catch (e) { res.status(503).json({ error: "Backups are not reachable right now." }); }
+});
 
 const staffProduct = ({ costPrice, purchases, ...p }) => ({ ...p, purchases: (purchases || []).map(({ id, qty, date }) => ({ id, qty, date })) });
 const staffSale = ({ costPrice, profit, ...x }) => x;
 
 // light check so phones can refresh quickly without downloading everything
-app.get("/api/rev", (req, res) => res.json({ rev: db.rev || 0, db: db.dbId }));
+app.get("/api/rev", (req, res) => res.json({ rev: db.rev || 0, db: db.dbId, v: 2 }));
 
 // ---------- STORES ----------
 app.get("/api/stores", (req, res) => {
@@ -386,6 +463,7 @@ app.get("/api/stores/:id", (req, res) => {
     cashInTotal: round2(totalIn + posCashIn),
     cashOutTotal: round2(expensesTotal + posCashOut + handoversTotal),
     posCashNet: round2(posCashIn - posCashOut),
+    staff: isOwner ? (s.staff || []).map(({ id, name }) => ({ id, name })) : undefined,
     isOwner, products: isOwner ? products : products.map(staffProduct),
     sales: s.sales.slice().reverse().map((x) => (isOwner ? x : staffSale(x))),
     corrections: isOwner ? (s.corrections || []).slice().reverse() : [],
@@ -416,7 +494,8 @@ app.get("/api/stores/:id/photos", (req, res) => {
 app.post("/api/stores", ownerAuth, async (req, res) => {
   const { name, registeredName, password, color } = req.body;
   if (!name || !password) return res.status(400).json({ error: "Name and password are required" });
-  const s = { id: uid(), name, registeredName: registeredName || "", password: hash(password),
+  if (String(password).length < 6) return res.status(400).json({ error: "Store password needs at least 6 characters." });
+  const s = { id: uid(), name, registeredName: registeredName || "", password: hashPass(password),
     color: color || "#1F4E79", lowStock: db.lowStockDefault,
     products: [], sales: [], corrections: [], debts: [], expenses: [], closings: [], photosAt: 0 };
   db.stores.push(s);
@@ -424,35 +503,104 @@ app.post("/api/stores", ownerAuth, async (req, res) => {
   res.json({ id: s.id });
 });
 
-app.post("/api/stores/:id/login", (req, res) => {
+app.post("/api/stores/:id/login", async (req, res) => {
   const s = getStore(req.params.id);
   if (!s) return res.status(404).json({ error: "Store not found" });
   if (tooManyTries(req, res, s.id)) return;
-  if (hash(req.body.password || "") === s.password) return res.json({ token: makeToken("store", s.id, s.password) });
-  wrongTry(req, s.id);
-  res.status(401).json({ error: "Wrong password for this store" });
+  const password = String(req.body.password || "");
+  const staffOnly = s.staffOnly || (s.staff || []).length > 0;
+  const name = String(req.body.name || "").trim().toLowerCase();
+  const account = staffOnly ? (s.staff || []).find((m) => m.name.toLowerCase() === name) : s;
+  if (!account || !samePass(password, account.password)) {
+    wrongTry(req, s.id);
+    return res.status(401).json({ error: staffOnly ? "Wrong name or password" : "Wrong password for this store" });
+  }
+  if (isOldHash(account.password)) { account.password = hashPass(password); await saveDB(); }
+  res.json(staffOnly
+    ? { token: makeToken("staff", s.id + ":" + account.id, account.password), name: account.name }
+    : { token: makeToken("store", s.id, s.password) });
+});
+
+// ---------- STAFF ACCOUNTS (owner only) ----------
+app.post("/api/stores/:id/staff", ownerOnly, async (req, res) => {
+  const s = req.store;
+  const name = String(req.body.name || "").trim().slice(0, 40);
+  const password = String(req.body.password || "");
+  if (!name) return res.status(400).json({ error: "Type the staff name." });
+  if (name.toLowerCase() === "owner") return res.status(400).json({ error: "Choose another name." });
+  if (password.length < 6) return res.status(400).json({ error: "Password needs at least 6 characters." });
+  s.staff = s.staff || [];
+  const old = s.staff.find((m) => m.name.toLowerCase() === name.toLowerCase());
+  if (old) old.password = hashPass(password);
+  else s.staff.push({ id: uid(), name, password: hashPass(password) });
+  // from now on only named logins: the shared password stops working
+  if (!s.staffOnly) { s.staffOnly = true; s.password = hashPass(uid() + uid()); }
+  await saveDB();
+  res.json({ ok: true });
+});
+app.delete("/api/stores/:id/staff/:staffId", ownerOnly, async (req, res) => {
+  req.store.staff = (req.store.staff || []).filter((m) => m.id !== req.params.staffId);
+  await saveDB();
+  res.json({ ok: true });
 });
 
 app.put("/api/stores/:id", ownerAuth, async (req, res) => {
   const s = getStore(req.params.id);
   if (!s) return res.status(404).json({ error: "Store not found" });
   const { name, registeredName, color, lowStock, newPassword } = req.body;
+  if (newPassword && String(newPassword).length < 6)
+    return res.status(400).json({ error: "Store password needs at least 6 characters." });
+  if (newPassword && (s.staff || []).length)
+    return res.status(400).json({ error: "This store uses staff logins. Change the staff passwords instead." });
   if (name) s.name = name;
   if (registeredName !== undefined) s.registeredName = registeredName;
   if (color) s.color = color;
   if (lowStock !== undefined) s.lowStock = Number(lowStock);
   if (newPassword) {
-    s.password = hash(newPassword);
+    s.password = hashPass(newPassword);
+    s.staffOnly = false;
   }
   await saveDB();
   res.json({ ok: true });
 });
 
+// deleting keeps a copy that the owner can restore
 app.delete("/api/stores/:id", ownerAuth, async (req, res) => {
-  db.stores = db.stores.filter((s) => s.id !== req.params.id);
-  await deleteStoreDoc(req.params.id);
+  const s = getStore(req.params.id);
+  if (!s) return res.json({ ok: true });
+  if (tooManyTries(req, res, "owner")) return;
+  if (!samePass(String((req.body || {}).password || ""), db.ownerPassword)) {
+    wrongTry(req, "owner");
+    return res.status(403).json({ error: "Wrong owner password. Nothing was deleted." });
+  }
+  const copy = { data: s, deletedAt: new Date().toISOString() };
+  if (mongoCol) {
+    try { await mongoCol.updateOne({ _id: "deleted:" + s.id }, { $set: copy }, { upsert: true }); }
+    catch (e) { return res.status(503).json(NOT_SAVED); }
+  } else db.deleted = [...(db.deleted || []), copy];
+  db.stores = db.stores.filter((x) => x.id !== s.id);
+  await deleteStoreDoc(s.id);
   await saveDB();
   res.json({ ok: true });
+});
+const deletedStores = async () =>
+  (mongoCol ? await mongoCol.find({ _id: { $regex: /^deleted:/ } }).toArray() : db.deleted || []);
+app.get("/api/deleted-stores", ownerAuth, async (req, res) => {
+  try { res.json((await deletedStores()).map((x) => ({ id: x.data.id, name: x.data.name, deletedAt: x.deletedAt }))); }
+  catch (e) { res.status(503).json(NOT_SAVED); }
+});
+app.post("/api/deleted-stores/:id/restore", ownerAuth, async (req, res) => {
+  try {
+    const found = (await deletedStores()).find((x) => x.data.id === req.params.id);
+    if (!found) return res.status(404).json({ error: "Deleted store not found" });
+    if (!getStore(found.data.id)) db.stores.push(found.data);
+    await saveDB();
+    if (!saveFailed) {
+      if (mongoCol) await mongoCol.deleteOne({ _id: "deleted:" + req.params.id });
+      else db.deleted = db.deleted.filter((x) => x.data.id !== req.params.id);
+    }
+    res.json({ ok: true });
+  } catch (e) { res.status(503).json(NOT_SAVED); }
 });
 
 // ---------- PRODUCTS ----------
@@ -525,6 +673,7 @@ app.post("/api/stores/:id/sales", storeAuth, async (req, res) => {
   const remaining = round2(Number(p.qtyArrived) - req.store.sales.filter((s) => s.productId === p.id).reduce((a, s) => a + Number(s.qty), 0));
   if (qty > remaining) return res.status(400).json({ error: `Only ${remaining} left in stock` });
   const amt = amount !== undefined && amount !== "" ? Number(amount) : round2(p.sellPrice * qty);
+  if (!(amt >= 0 && Number.isFinite(amt))) return res.status(400).json({ error: "Amount cannot be negative." });
   const sale = { id: uid(), productId: p.id, productName: p.name, qty, amount: amt, costPrice: p.costPrice,
     profit: round2(amt - qty * p.costPrice), worker: String(worker).trim(), date: nowISO() };
   req.store.sales.push(sale);
@@ -957,5 +1106,7 @@ loadDB().then(async (loaded) => {
   }
   if (fixed) { console.log("Old photos fixed:", fixed); await saveDB(); }
   await release();
+  dailyBackup();
+  setInterval(dailyBackup, 3600000);
   app.listen(PORT, () => console.log("Server running on port " + PORT));
 }).catch((e) => { console.error("Startup failed:", e.message); process.exit(1); });
