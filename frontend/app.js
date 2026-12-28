@@ -1731,6 +1731,44 @@ async function doBackup() {
     alert("Backup downloaded ✅ Keep this file safe.");
   } catch (e) { alert(e.message); }
 }
+// a spreadsheet for reading: the records without the photos
+function reportCsv(data) {
+  const cell = (v) => {
+    let t = v === undefined || v === null ? "" : String(v);
+    if (typeof v === "string" && /^[=+\-@\t\r]/.test(t)) t = "'" + t; // typed text must never run as a formula
+    return '"' + t.replace(/"/g, '""') + '"';
+  };
+  const when = (d) => {
+    if (!d) return "";
+    const x = new Date(d), two = (n) => String(n).padStart(2, "0");
+    return isNaN(x) ? d : `${x.getFullYear()}-${two(x.getMonth() + 1)}-${two(x.getDate())} ${two(x.getHours())}:${two(x.getMinutes())}`;
+  };
+  const rows = [];
+  const table = (title, head, body) => rows.push([], [title], head, ...(body.length ? body : [["None"]]));
+  for (const s of data.stores) {
+    const sales = s.sales || [];
+    rows.push([], ["STORE: " + s.name]);
+    table("STOCK", ["Product", "Arrived", "Sold", "Remaining", "Buying price", "Selling price"], (s.products || []).map((p) => {
+      const sold = sales.filter((x) => x.productId === p.id).reduce((a, x) => a + Number(x.qty), 0);
+      return [p.name, p.qtyArrived, +sold.toFixed(2), +(p.qtyArrived - sold).toFixed(2), p.costPrice, p.sellPrice];
+    }));
+    table("SALES", ["Date", "Product", "Quantity", "Amount", "Profit", "Sold by"],
+      sales.map((x) => [when(x.date), x.productName, x.qty, x.amount, x.profit, x.worker]));
+    table("DEBTS", ["Date", "Customer", "Amount", "Status", "Recorded by", "Paid on", "Paid confirmed by"],
+      (s.debts || []).map((x) => [when(x.date), x.customer, x.amount, x.paid ? "PAID" : "UNPAID", x.worker, when(x.paidDate), x.paidBy]));
+    table("EXPENSES", ["Date", "Reason", "Amount", "Paid from"],
+      (s.expenses || []).map((x) => [when(x.date), x.reason, x.amount, x.paidFrom || "CASH"]));
+  }
+  return "\ufeff" + rows.map((r) => r.map(cell).join(",")).join("\r\n"); // the first mark lets Excel read ₦
+}
+async function doReport() {
+  try {
+    const a = document.createElement("a");
+    a.href = URL.createObjectURL(new Blob([reportCsv(await api("/api/export"))], { type: "text/csv;charset=utf-8" }));
+    a.download = "my-stores-report-" + new Date().toISOString().slice(0, 10) + ".csv";
+    document.body.appendChild(a); a.click(); a.remove();
+  } catch (e) { alert(e.message); }
+}
 async function downloadDay(day) {
   try { saveFile(await api("/api/backups/" + day), "my-stores-backup-" + day + ".json"); }
   catch (e) { alert(e.message); }
@@ -1745,6 +1783,9 @@ async function renderSafety(msg = "") {
       <div class="card"><h2>Your own copy</h2>
         <p class="small">A file on your phone stays safe even if the database is lost. Download one every week.</p>
         <button class="btn btn-green btn-block" onclick="doBackup()">💾 Download everything now</button></div>
+      <div class="card"><h2>Readable report</h2>
+        <p class="small">Stock, sales, debts and expenses as a spreadsheet. Opens in Excel or Google Sheets. No photos, so it is not a backup.</p>
+        <button class="btn btn-primary btn-block" onclick="doReport()">📄 Download readable report</button></div>
       <div class="card"><h2>Automatic daily backups</h2>
         <p class="small">Kept for 14 days inside the same database.</p>
         ${days.length ? days.map((x) => `<div style="display:flex;justify-content:space-between;align-items:center;margin:6px 0">
