@@ -12,6 +12,38 @@ process.env.TZ = "Africa/Lagos";
 
 const app = express();
 app.use(cors());
+
+// ---------- RENDER ----------
+// Each server keeps its own copy of the data and writes all of it back, so two
+// servers on one database erase each other's sales. Render (which sets RENDER=true)
+// therefore passes every API call to Railway, the only server that saves.
+const FORWARD_TO = process.env.RENDER
+  ? process.env.RAILWAY_API || "https://cnuo-production.up.railway.app"
+  : "";
+if (FORWARD_TO) {
+  const target = new URL(FORWARD_TO);
+  const client = require(target.protocol === "http:" ? "http" : "https");
+  app.use("/api", (req, res) => {
+    // "unreachable" makes the phone queue the entry and send it later.
+    const fail = () => {
+      if (res.headersSent) return res.destroy();
+      res.status(503).json({ error: "Server unreachable, try again" });
+    };
+    const up = client.request(new URL(req.originalUrl, target), {
+      method: req.method,
+      headers: { ...req.headers, host: target.host },
+      timeout: 30000
+    }, (r) => {
+      if ([502, 503, 504].includes(r.statusCode)) { r.resume(); return fail(); }
+      res.writeHead(r.statusCode, r.headers);
+      r.pipe(res);
+    });
+    up.on("timeout", () => up.destroy(new Error("timeout")));
+    up.on("error", fail);
+    req.pipe(up);
+  });
+}
+
 app.use(express.json({ limit: "25mb" }));
 
 const DATA_FILE = path.join(__dirname, "data.json");
@@ -782,7 +814,9 @@ app.get("/", (req, res) => res.redirect("/frontend/"));
 
 // ---------- START ----------
 let db;
-loadDB().then(async (loaded) => {
+const listen = () => app.listen(PORT, () => console.log("Server running on port " + PORT));
+if (FORWARD_TO) listen(); // no database connection here, so nothing to overwrite
+else loadDB().then(async (loaded) => {
   db = loaded;
   let fixed = 0;
   for (const s of db.stores) {
@@ -796,5 +830,5 @@ loadDB().then(async (loaded) => {
     if (touched) s.photosAt = Date.now();
   }
   if (fixed) { console.log("Old photos fixed:", fixed); await saveDB(); }
-  app.listen(PORT, () => console.log("Server running on port " + PORT));
+  listen();
 }).catch((e) => { console.error("Startup failed:", e.message); process.exit(1); });
