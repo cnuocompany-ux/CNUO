@@ -13,48 +13,123 @@ let selectedColor = "#1F4E79";
 let editingProduct = null;
 let saleSaving = false;
 const photoCache = {};
-// ---------- OFFLINE OUTBOX: save on phone when no network, auto-send later ----------
-let outbox = [];
-try { outbox = JSON.parse(localStorage.getItem("cnuo_outbox") || "[]"); } catch (e) { outbox = []; }
-let outboxSyncing = false;
-function saveOutbox() { try { localStorage.setItem("cnuo_outbox", JSON.stringify(outbox)); } catch (e) {} }
-function isNetError(e) { return !navigator.onLine || /failed to fetch|network|timeout|unreachable/i.test(String(e && e.message)); }
-async function submitWrite(path, method, payload) {
-  try { await api(path, { method, body: JSON.stringify(payload) }); return { ok: true }; }
-  catch (e) {
-    if (isNetError(e)) { outbox.push({ path, method, payload, at: Date.now() }); saveOutbox(); return { queued: true }; }
-    throw e;
+// ---------- OUTBOX: every record is saved on the phone first, then sent ----------
+// An entry leaves the phone only after the server confirms it. Each has its own
+// id, so sending it again can never record it twice.
+const OUTBOX_KEY = "cnuo_outbox";
+const QUEUED_MSG = "📶 No network — saved on this phone. It will send by itself.";
+const newId = () => Date.now().toString(36) + "-" + Math.random().toString(36).slice(2, 12);
+let memoryBox = null; // only used if the phone's storage is full
+function readOutbox() {
+  if (memoryBox) return memoryBox;
+  let list = [];
+  try { list = JSON.parse(localStorage.getItem(OUTBOX_KEY) || "[]"); } catch (e) {}
+  // entries queued by the previous version of the app
+  if (list.some((x) => !x.rid)) {
+    list = list.map((x) => (x.rid ? x : { rid: newId(), path: x.path, method: x.method, body: JSON.stringify(x.payload), at: x.at }));
+    writeOutbox(list);
   }
+  return list;
 }
-async function syncOutbox() {
-  if (outboxSyncing || !outbox.length || !navigator.onLine) return;
-  outboxSyncing = true;
-  let sent = 0, dropped = 0;
-  while (outbox.length && navigator.onLine) {
-    const item = outbox[0];
-    try { await api(item.path, { method: item.method, body: JSON.stringify(item.payload) }); outbox.shift(); sent++; }
-    catch (e) {
-      if (isNetError(e)) break;             // still offline — retry later
-      outbox.shift(); dropped++;            // server rejected it (e.g. not enough stock left)
+function writeOutbox(list) {
+  const text = JSON.stringify(list);
+  try { localStorage.setItem(OUTBOX_KEY, text); memoryBox = null; return; } catch (e) {}
+  // storage full: drop the offline viewing copies to make room
+  try {
+    Object.keys(localStorage).filter((k) => k.startsWith("cnuo_cache_")).forEach((k) => localStorage.removeItem(k));
+    localStorage.setItem(OUTBOX_KEY, text); memoryBox = null;
+  } catch (e) { memoryBox = list; alert("⚠️ Phone storage is full. Keep this app open until the network returns."); }
+}
+const changeItem = (rid, change) => writeOutbox(readOutbox().map((x) => (x.rid === rid ? { ...x, ...change } : x)));
+const removeItem = (rid) => writeOutbox(readOutbox().filter((x) => x.rid !== rid));
+const isNetError = (e) => !!(e && e.net);
+const waiting = {};   // rid -> the screen that is waiting for the answer
+const recent = {};    // same entry tapped twice -> one record
+let flushing = null;
+let justQueued = false;
+
+function write(path, method, body) {
+  const key = method + " " + path + " " + (body || "");
+  if (recent[key]) return recent[key];
+  const item = { rid: newId(), path, method, body, at: Date.now() };
+  const result = new Promise((resolve, reject) => { waiting[item.rid] = { resolve, reject }; });
+  recent[key] = result;
+  result.then(() => setTimeout(() => delete recent[key], 3000), () => delete recent[key]);
+  writeOutbox([...readOutbox(), item]);
+  updateOutboxBadge();
+  syncOutbox();
+  return result;
+}
+function answerQueued() {
+  for (const rid in waiting) { justQueued = true; waiting[rid].resolve({ queued: true }); delete waiting[rid]; }
+}
+function syncOutbox() {
+  if (!flushing) flushing = flush().finally(() => {
+    flushing = null;
+    if (Object.keys(waiting).length) syncOutbox();
+  });
+  return flushing;
+}
+async function flush() {
+  const tried = new Set();
+  let sentLater = 0, item;
+  while ((item = readOutbox().find((x) => !x.failed && !tried.has(x.rid)))) {
+    tried.add(item.rid);
+    const who = waiting[item.rid];
+    try {
+      const data = await send(item.path, { method: item.method, body: item.body,
+        headers: { "x-request-id": item.rid, "x-recorded-at": new Date(item.at).toISOString() } });
+      removeItem(item.rid);
+      if (who) { delete waiting[item.rid]; who.resolve(data); } else sentLater++;
+    } catch (e) {
+      if (isNetError(e)) { answerQueued(); break; }   // keep it, try again later
+      if (who) { removeItem(item.rid); delete waiting[item.rid]; who.reject(e); }  // shown on screen now
+      else if (e.status === 401 || e.status === 403) changeItem(item.rid, { needsLogin: true }); // sent after login
+      else changeItem(item.rid, { failed: e.message });               // kept until the user has seen it
     }
   }
-  outboxSyncing = false;
-  saveOutbox();
-  updateOutboxBadge();
-  if (sent > 0 || dropped > 0) {
-    const msg = (sent ? sent + " queued item(s) sent ✅" : "") + (dropped ? " " + dropped + " could not be sent (stock changed) — please check" : "");
-    if (storeId) { try { renderStore(storeId, undefined, msg.trim()); } catch (e) {} }
-    else if (sent > 0) alert("📶 " + msg.trim());
+  for (const rid in waiting) if (!readOutbox().some((x) => x.rid === rid)) { // sent by another open tab
+    waiting[rid].resolve({ ok: true }); delete waiting[rid];
   }
+  updateOutboxBadge();
+  if (sentLater && storeId && !document.querySelector("input:focus, textarea:focus")) {
+    renderStore(storeId, currentTab, sentLater + " saved item(s) sent ✅");
+  }
+}
+async function submitWrite(path, method, payload) {
+  return api(path, { method, body: JSON.stringify(payload) });
+}
+function badgeText() {
+  const list = readOutbox(), bad = list.filter((x) => x.failed).length;
+  const login = list.filter((x) => x.needsLogin).length;
+  return (bad ? "⚠️ " + bad + " not accepted — tap" : "📶 " + list.length + " waiting to send" + (login ? " — log in again" : ""));
 }
 function updateOutboxBadge() {
   document.querySelectorAll("[data-outbox-badge]").forEach((el) => {
-    el.style.display = outbox.length ? "" : "none";
-    el.textContent = "📶 " + outbox.length + " queued";
+    el.style.display = readOutbox().length ? "" : "none";
+    el.textContent = badgeText();
   });
 }
+function describeItem(x) {
+  const what = x.path.split("/").filter(Boolean).pop();
+  let p = {}; try { p = JSON.parse(x.body || "{}"); } catch (e) {}
+  delete p.photo;
+  return new Date(x.at).toLocaleString() + " — " + what + " " + Object.entries(p).filter(([k, v]) => v !== "" && k !== "productId").map(([k, v]) => k + ": " + v).join(", ");
+}
+document.addEventListener("click", (ev) => {
+  if (!ev.target.closest("[data-outbox-badge]")) return;
+  const list = readOutbox();
+  const bad = list.filter((x) => x.failed);
+  if (!bad.length) { alert("Waiting to send:\n\n" + list.map(describeItem).join("\n")); syncOutbox(); return; }
+  for (const x of bad) {
+    if (confirm("The server did not accept this:\n\n" + describeItem(x) + "\n\nReason: " + x.failed +
+      "\n\nWrite it down. OK = remove it from this list. Cancel = keep it.")) removeItem(x.rid);
+  }
+  updateOutboxBadge();
+});
 window.addEventListener("online", () => syncOutbox());
-setInterval(() => { if (outbox.length) syncOutbox(); }, 30000);
+setInterval(() => { if (readOutbox().length) syncOutbox(); }, 10000);
+setTimeout(() => { if (readOutbox().length) syncOutbox(); }, 1000);
 // store view cache for offline viewing
 const storeCache = {};
 try { for (const k in localStorage) { if (k.indexOf("cnuo_cache_") === 0) { try { storeCache[k.replace("cnuo_cache_", "")] = JSON.parse(localStorage[k]); } catch (e) {} } } } catch (e) {}
@@ -332,13 +407,27 @@ const purchaseLine = (p) => (p.purchases || [])
   .map((b) => `${smartDate(b.date)}: ${fmtQty(b.qty)} @ ${money(b.costPrice)}${b.supplier ? " from " + esc(b.supplier) : ""}`)
   .join(" · ");
 
-async function api(path, opts = {}) {
-  const headers = { "Content-Type": "application/json" };
+function api(path, opts = {}) {
+  const method = opts.method || "GET";
+  if (method === "GET" || /\/login$/.test(path)) return send(path, opts);
+  return write(path, method, opts.body);
+}
+async function send(path, opts = {}) {
+  const headers = { "Content-Type": "application/json", ...opts.headers };
   if (ownerToken) headers["x-owner-token"] = ownerToken;
   if (storeToken) headers["x-store-token"] = storeToken;
-  const r = await fetch(API + path, { ...opts, headers });
-  const data = await r.json().catch(() => ({}));
-  if (!r.ok) throw new Error(data.error || "Something went wrong");
+  const stop = new AbortController();
+  const timer = setTimeout(() => stop.abort(), 30000);
+  let r, data;
+  try {
+    r = await fetch(API + path, { ...opts, headers, signal: stop.signal });
+    data = await r.json();
+  } catch (e) {
+    if (!r || r.ok) throw Object.assign(new Error("No network"), { net: true });
+    data = {};
+  } finally { clearTimeout(timer); }
+  if (!r.ok) throw Object.assign(new Error(data.error || "Something went wrong"),
+    { status: r.status, net: r.status >= 500 || r.status === 408 || r.status === 429 });
   return data;
 }
 
@@ -543,11 +632,13 @@ async function saveSetup() {
 
 // ================= HOME =================
 async function renderHome(msg = "") {
+  if (justQueued) { msg = QUEUED_MSG; justQueued = false; }
   let stores = [];
-  try { stores = await api("/api/stores"); } catch (e) {}
+  try { stores = await api("/api/stores"); localStorage.setItem("cnuo_stores", JSON.stringify(stores)); }
+  catch (e) { try { stores = JSON.parse(localStorage.getItem("cnuo_stores") || "[]"); } catch (e2) {} }
   app.innerHTML = `<div class="topbar">
       <h1>🏪 My Stores</h1>
-      <span data-outbox-badge class="badge badge-low" style="display:${outbox.length ? "" : "none"}">📶 ${outbox.length} queued</span>
+      <span data-outbox-badge class="badge badge-low" style="display:${readOutbox().length ? "" : "none"}">${badgeText()}</span>
       <div>
         ${ownerToken ? `<button class="btn btn-primary" onclick="renderReport()">📰 Report</button>
         <button class="btn btn-green" onclick="showAddStore()">+ Add Store</button>
@@ -658,6 +749,7 @@ function clearStoreLogin() { storeToken = ""; storeId = "";
 
 async function renderStore(id, tab = "sale", msg = "") {
   currentTab = tab;
+  if (justQueued) { msg = QUEUED_MSG; justQueued = false; }
   let d, offline = false;
   try {
     d = await api(`/api/stores/${id}`);
@@ -666,7 +758,8 @@ async function renderStore(id, tab = "sale", msg = "") {
     try { localStorage.setItem("cnuo_cache_" + id, JSON.stringify(d)); } catch (e) {}
     setTimeout(syncOutbox, 300);
   } catch (e) {
-    if (!navigator.onLine && storeCache[id]) { d = storeCache[id]; offline = true; }
+    if (isNetError(e) && storeCache[id]) { d = storeCache[id]; offline = true; }
+    else if (isNetError(e)) { app.innerHTML = `<div class="container"><div class="card"><p>📶 No network. Connect once to open this store.</p><button class="btn btn-primary btn-block" onclick="renderStore('${id}')">Try again</button></div></div>`; return; }
     else { clearStoreLogin(); return openStore(id, "this store"); }
   }
   if (editingProduct && !d.products.find((p) => p.id === editingProduct)) editingProduct = null;
@@ -735,7 +828,7 @@ async function renderStore(id, tab = "sale", msg = "") {
       ${dlProducts}${dlSuppliers}${dlCustomers}
       ${msg ? `<div class="msg msg-ok">${esc(msg)}</div>` : ""}
       ${offline ? `<div class="msg msg-error">📶 OFFLINE — showing last saved data. Sales will queue on this phone.</div>` : ""}
-      <span data-outbox-badge class="badge badge-low" style="display:${outbox.length ? "" : "none"}">📶 ${outbox.length} queued</span>
+      <span data-outbox-badge class="badge badge-low" style="display:${readOutbox().length ? "" : "none"}">${badgeText()}</span>
       ${sellerName(id) ? `<div class="card" style="padding:10px 14px;margin:0 0 10px 0">👤 Selling today: <b>${esc(sellerName(id))}</b></div>` : ""}
       ${(() => {
         const lh = d.lastHandover || null;
@@ -755,7 +848,7 @@ async function renderStore(id, tab = "sale", msg = "") {
       <div class="stat-row">
         <div class="stat"><div class="num">${money(d.totals.totalIn)}</div><div class="lbl">💰 All-time SOLD</div></div>
         ${d.isOwner ? `<div class="stat"><div class="num">${money(d.totals.spent)}</div><div class="lbl">🛒 SPENT on goods</div></div>` : ""}
-        ${d.isOwner ? `<div class="stat"><div class="num">${money(d.expensesTotal || 0)}</div><div class="lbl">💸 EXPENSES</div></div>` : ""}
+        <div class="stat"><div class="num">${money(d.expensesTotal || 0)}</div><div class="lbl">💸 EXPENSES</div></div>
         <div class="stat"><div class="num">${money(d.owedTotal || 0)}</div><div class="lbl">🧾 OWED to you</div></div>
       </div>
       <div class="stat-row">
@@ -781,6 +874,7 @@ async function renderStore(id, tab = "sale", msg = "") {
         <div class="tab ${tab === "day" ? "active" : ""}" onclick="renderStore('${id}','day')">📅 Day view</div>
         <div class="tab ${tab === "handover" ? "active" : ""}" onclick="renderStore('${id}','handover')">🤝 Handover</div>
         <div class="tab ${tab === "notes" ? "active" : ""}" onclick="renderStore('${id}','notes')">📣 Notes</div>
+        ${d.isOwner ? `<div class="tab ${tab === "info" ? "active" : ""}" onclick="renderStore('${id}','info')">🔎 Product info</div>` : ""}
         ${d.isOwner ? `<div class="tab ${tab === "customers" ? "active" : ""}" onclick="renderStore('${id}','customers')">👗 Customers</div>` : ""}
         ${d.isOwner ? `<div class="tab ${tab === "expenses" ? "active" : ""}" onclick="renderStore('${id}','expenses')">💸 Expenses</div>` : ""}
         ${d.isOwner ? `<div class="tab ${tab === "profit" ? "active" : ""}" onclick="renderStore('${id}','profit')">📈 Profit</div>` : ""}
@@ -902,6 +996,14 @@ async function renderStore(id, tab = "sale", msg = "") {
           </tr>`).join("")}
         </table></div>` : ""}
       </div></div>
+
+      ${d.isOwner ? `<div class="section ${tab === "info" ? "active" : ""}"><div class="card">
+        <h2>🔎 Product info (owner only)</h2>
+        <label>Type any part of the product name</label>
+        <input id="infoSearch" autocomplete="off" placeholder="e.g. ankara" oninput="searchInfo()" />
+        <div id="infoResults"></div>
+        <div id="infoCard"></div>
+      </div></div>` : ""}
 
       ${d.isOwner ? `<div class="section ${tab === "expenses" ? "active" : ""}"><div class="card">
         <h2>💸 Expenses (owner only)</h2>
@@ -1084,7 +1186,7 @@ async function renderStore(id, tab = "sale", msg = "") {
   updateOutboxBadge();
   if (tab === "day") setTimeout(() => loadDay(id), 60);
 
-  // AUTO-REFRESH: check every 20s; re-render only if data changed,
+  // AUTO-REFRESH: check every 5s; re-render only if data changed,
   // never while typing, never while Amara is talking, never when tab hidden
   clearInterval(refreshTimer);
   refreshTimer = setInterval(async () => {
@@ -1099,16 +1201,56 @@ async function renderStore(id, tab = "sale", msg = "") {
     if ((selEl && selEl.value) || (qtyEl && qtyEl.value && Number(qtyEl.value) !== 1)
         || (amtEl && amtEl.value) || (srchEl && srchEl.value) || editingProduct) return;
     try {
-      const d2 = await api(`/api/stores/${id}`);
-      if (lastRev !== null && d2.rev !== lastRev) {
+      const { rev } = await api("/api/rev");
+      if (lastRev !== null && rev !== lastRev) {
         const y = window.scrollY;
         await renderStore(id, currentTab, "", true);
         window.scrollTo(0, y);
-      } else { lastRev = d2.rev; }
+      }
     } catch (e) {}
-  }, 20000);
+  }, 5000);
   renderSalePicker(d.products);
+  infoData = d;
+  if (infoStore !== id) { infoStore = id; infoPid = null; }
+  showInfo(infoPid);
   if (d.products.some((p) => p.hasPhoto)) ensurePhotos(id, d.photosAt || 0);
+}
+
+// ---------- PRODUCT INFO: everything about one product ----------
+let infoData = null, infoStore = null, infoPid = null;
+function searchInfo() {
+  const q = val("infoSearch").toLowerCase().trim();
+  const box = document.getElementById("infoResults");
+  document.getElementById("infoCard").innerHTML = "";
+  infoPid = null;
+  if (!q) { box.innerHTML = ""; return; }
+  const list = infoData.products.filter((p) => p.name.toLowerCase().includes(q));
+  box.innerHTML = list.length ? list.map((p) => `
+    <div onclick="showInfo('${p.id}')" style="padding:11px;border-bottom:1px solid #eee;cursor:pointer"><b>${esc(p.name)}</b></div>`).join("")
+    : `<p class="small">No product with that name.</p>`;
+}
+function showInfo(pid) {
+  const box = document.getElementById("infoCard");
+  const p = pid && infoData.products.find((x) => x.id === pid);
+  if (!box || !p) return;
+  infoPid = pid;
+  document.getElementById("infoResults").innerHTML = "";
+  if (document.activeElement) document.activeElement.blur(); // lets the screen refresh again
+  const sales = infoData.sales.filter((s) => s.productId === p.id);
+  const sum = (list, f) => Math.round(list.reduce((a, x) => a + f(x), 0) * 100) / 100;
+  const received = sum(sales, (s) => s.amount);
+  const costOfSold = sum(sales, (s) => s.qty * (s.costPrice || 0));
+  const profit = Math.round((received - costOfSold) * 100) / 100;
+  const buys = p.purchases || [];
+  const stat = (n, label) => `<div class="stat"><div class="num">${n}</div><div class="lbl">${label}</div></div>`;
+  box.innerHTML = `<h3 style="margin-top:14px">${esc(p.name)}</h3>
+    <div class="stat-row">${stat(money(p.costPrice), "You buy at (now)")}${stat(money(p.sellPrice), "You sell at (now)")}</div>
+    <div class="stat-row">${stat(fmtQty(p.qtyArrived), "Bought so far")}${stat(fmtQty(p.sold), "Sold so far")}${stat(fmtQty(p.remaining), "Left")}</div>
+    <div class="stat-row">${stat(money(sum(buys, (b) => b.qty * (b.costPrice || 0))), "Spent buying it")}${stat(money(received), "Received from sales")}${stat(`<span style="color:${profit >= 0 ? "#2e7d32" : "#c62828"}">${money(profit)}</span>`, "Profit made")}</div>
+    <p class="small">Profit = money received − what the sold ones cost you.</p>
+    ${buys.length ? `<div style="overflow-x:auto"><table><tr><th>Bought on</th><th>Qty</th><th>Price each</th><th>From</th></tr>
+      ${buys.map((b) => `<tr><td class="small">${smartDate(b.date)}</td><td>${fmtQty(b.qty)}</td><td>${money(b.costPrice)}</td><td>${esc(b.supplier || "—")}</td></tr>`).join("")}
+    </table></div>` : `<p class="small">No purchase records.</p>`}`;
 }
 
 // ---------- searchable product picker ----------
@@ -1172,7 +1314,7 @@ async function doSale(id) {
       amount: val("saleAmount") === "" ? undefined : Number(val("saleAmount")),
       worker: sellerName(id) });
     saleSaving = false;
-    renderStore(id, "sale", r.queued ? `📶 No network — sale saved on this phone (${outbox.length} queued). It will send automatically.` : "Sale saved ✅");
+    renderStore(id, "sale", r.queued ? QUEUED_MSG : "Sale saved ✅");
   } catch (e) {
     saleSaving = false;
     if (btn) { btn.disabled = false; btn.textContent = "💾 Save sale"; }
@@ -1262,7 +1404,7 @@ async function doAddHandover(id) {
   if (!(amount > 0)) { document.getElementById("hoMsg").innerHTML = `<div class="msg msg-error">Type the amount given to the owner.</div>`; return; }
   try {
     const r = await submitWrite(`/api/stores/${id}/handovers`, "POST", { amount, note: val("hoNote"), worker: sellerName(id) });
-    renderStore(id, "handover", r.queued ? `📶 No network — saved on this phone (${outbox.length} queued).` : "🤝 Recorded ✅ Staff count cleared — new sales start counting now.");
+    renderStore(id, "handover", r.queued ? QUEUED_MSG : "🤝 Recorded ✅ Staff count cleared — new sales start counting now.");
   } catch (e) { document.getElementById("hoMsg").innerHTML = `<div class="msg msg-error">${esc(e.message)}</div>`; }
 }
 async function doDeleteHandover(id, hid) {
@@ -1360,7 +1502,7 @@ async function loadDay(id) {
   if (r.expenses.length) h += `<h3 style="margin-top:12px">💸 Expenses (${money(t.expensesTotal)})</h3>
     <div style="overflow-x:auto"><table>
       <tr><th>Reason</th><th>Amount</th></tr>
-      ${r.expenses.map((e) => `<tr><td>${esc(e.reason)}</td><td>${money(e.amount)}</td></tr>`).join("")}
+      ${r.expenses.map((e) => `<tr><td>${esc(e.reason || "—")}</td><td>${money(e.amount)}</td></tr>`).join("")}
     </table></div>`;
   if (r.closings.length) h += `<h3 style="margin-top:12px">🔒 Closing</h3>
     <div style="overflow-x:auto"><table>
@@ -1384,7 +1526,7 @@ async function doAddDebt(id) {
     const r = await submitWrite(`/api/stores/${id}/debts`, "POST", {
       customer: val("dbCustomer"), amount: Number(val("dbAmount")),
       note: val("dbNote"), worker: sellerName(id) });
-    renderStore(id, "debts", r.queued ? `📶 No network — saved on this phone (${outbox.length} queued).` : "Debt recorded ✅ The owner can see it anytime.");
+    renderStore(id, "debts", r.queued ? QUEUED_MSG : "Debt recorded ✅ The owner can see it anytime.");
   } catch (e) { document.getElementById("debtMsg").innerHTML = `<div class="msg msg-error">${esc(e.message)}</div>`; }
 }
 async function doPayDebt(id, did) {
@@ -1432,7 +1574,7 @@ async function doClosing(id) {
     const r = await api(`/api/stores/${id}/closing`, { method: "POST", body: JSON.stringify({
       counted: Number(counted), worker: sellerName(id) }) });
     const diff = r.difference;
-    const msg = diff === 0
+    const msg = r.queued ? QUEUED_MSG : diff === undefined ? "Closing saved ✅" : diff === 0
       ? `Closing saved: counted ${money(r.counted)} = expected ✅ Perfect.`
       : `Closing saved: counted ${money(r.counted)}, expected ${money(r.expected)} — DIFFERENCE ${diff > 0 ? "+" : ""}${money(diff)} (owner sees this in history)`;
     renderStore(id, "close", msg);
@@ -1457,7 +1599,7 @@ async function doAddProduct(id) {
     const r = await submitWrite(`/api/stores/${id}/products`, "POST",
       { name, qtyArrived: qty, costPrice: cost, sellPrice: sell, photo, supplier });
     if (r.queued) {
-      msg.innerHTML = `<div class="msg msg-ok">📶 No network — saved on this phone (${outbox.length} queued). It will appear when network returns.</div>`;
+      msg.innerHTML = `<div class="msg msg-ok">${QUEUED_MSG}</div>`;
       updateOutboxBadge();
     } else {
       renderStore(id, "stock", "📦 Product added ✅ Stock, sell list and money updated everywhere.");

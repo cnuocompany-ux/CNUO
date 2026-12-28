@@ -5,6 +5,7 @@ const cors = require("cors");
 const crypto = require("crypto");
 const fs = require("fs");
 const path = require("path");
+const { AsyncLocalStorage } = require("async_hooks");
 const { MongoClient } = require("mongodb");
 const Jimp = require("jimp");
 
@@ -13,6 +14,52 @@ process.env.TZ = "Africa/Lagos";
 const app = express();
 app.use(cors());
 app.use(express.json({ limit: "25mb" }));
+
+// ---------- SAVE ONCE, NEVER TWICE ----------
+// Every write carries an id from the phone. The id is stored together with the
+// record, so a re-send (bad network, double tap) never records a second time.
+const writeContext = new AsyncLocalStorage();
+const nowISO = () => (writeContext.getStore() || {}).at || new Date().toISOString();
+const inProgress = new Set();
+const replies = new Map();
+let saveFailed = false;
+const NOT_SAVED = { error: "Not saved yet - it will be sent again." };
+
+function markDone() {
+  const ctx = writeContext.getStore();
+  if (!ctx || !ctx.rid) return;
+  const s = ctx.storeId ? db.stores.find((x) => x.id === ctx.storeId) : db.stores[db.stores.length - 1];
+  if (!s) return;
+  s.done = s.done || [];
+  if (!s.done.includes(ctx.rid)) s.done.push(ctx.rid);
+  if (s.done.length > 3000) s.done = s.done.slice(-3000);
+}
+
+app.use("/api", async (req, res, next) => {
+  if (req.method === "GET" || /\/login$/.test(req.path)) return next();
+  const rid = String(req.headers["x-request-id"] || "").slice(0, 64);
+  const send = res.json.bind(res);
+  const t = Date.parse(req.headers["x-recorded-at"]);
+  const at = t <= Date.now() && t > Date.now() - 60 * 86400000 ? new Date(t).toISOString() : "";
+
+  if (rid && db.stores.some((s) => (s.done || []).includes(rid))) {
+    await saveDB(); // make sure the earlier attempt really reached the database
+    return saveFailed ? res.status(503).json(NOT_SAVED) : res.json(replies.get(rid) || { ok: true });
+  }
+  if (rid && inProgress.has(rid)) return res.status(503).json(NOT_SAVED);
+  if (rid) { inProgress.add(rid); res.on("close", () => inProgress.delete(rid)); }
+
+  res.json = (body) => {
+    if (res.statusCode < 400 && saveFailed) { res.status(503); return send(NOT_SAVED); }
+    if (rid && res.statusCode < 400) {
+      replies.set(rid, body);
+      if (replies.size > 1000) replies.delete(replies.keys().next().value);
+    }
+    return send(body);
+  };
+  const m = req.path.match(/^\/stores\/([^/]+)/);
+  writeContext.run({ rid, at, storeId: m && m[1] }, next);
+});
 
 const DATA_FILE = path.join(__dirname, "data.json");
 const PORT = process.env.PORT || 3000;
@@ -78,6 +125,7 @@ async function loadDB() {
 }
 
 async function saveDB() {
+  markDone();
   db.rev = Date.now(); // revision: tells every phone when data changed
   try { fs.writeFileSync(DATA_FILE, JSON.stringify(db, null, 2)); } catch (e) {}
   if (mongoCol) {
@@ -88,10 +136,10 @@ async function saveDB() {
         await mongoCol.updateOne({ _id: "store:" + s.id }, { $set: { data: s } }, { upsert: true });
       }
     };
-    try { await doSave(); }
+    try { await doSave(); saveFailed = false; }
     catch (e) {
       console.error("Mongo save failed, retrying:", e.message);
-      try { await connectMongo(); if (mongoCol) await doSave(); } catch (e2) { console.error("Mongo save failed again:", e2.message); }
+      try { await connectMongo(); await doSave(); saveFailed = false; } catch (e2) { saveFailed = true; console.error("Mongo save failed again:", e2.message); }
     }
   }
 }
@@ -164,6 +212,9 @@ app.post("/api/owner/password", ownerAuth, async (req, res) => {
 
 app.get("/api/export", ownerAuth, (req, res) => res.json(db));
 
+// light check so phones can refresh quickly without downloading everything
+app.get("/api/rev", (req, res) => res.json({ rev: db.rev || 0 }));
+
 // ---------- STORES ----------
 app.get("/api/stores", (req, res) => {
   res.json(db.stores.map((s) => ({ id: s.id, name: s.name, registeredName: s.registeredName, color: s.color })));
@@ -233,12 +284,12 @@ app.get("/api/stores/:id", (req, res) => {
     isOwner, products, sales: s.sales.slice().reverse(),
     corrections: isOwner ? (s.corrections || []).slice().reverse() : [],
     debts: unpaid, debtsPaid: paidDebts, owedTotal,
-    posToday: (() => { const t = new Date().toISOString().slice(0, 10); return (s.pos || []).filter((x) => x.date.slice(0, 10) === t).slice().reverse(); })(),
-    posChargesToday: round2((s.pos || []).filter((x) => x.date.slice(0, 10) === new Date().toISOString().slice(0, 10)).reduce((a, x) => a + x.charge, 0)),
+    posToday: (() => { const t = nowISO().slice(0, 10); return (s.pos || []).filter((x) => x.date.slice(0, 10) === t).slice().reverse(); })(),
+    posChargesToday: round2((s.pos || []).filter((x) => x.date.slice(0, 10) === nowISO().slice(0, 10)).reduce((a, x) => a + x.charge, 0)),
     posChargesAll: round2((s.pos || []).reduce((a, x) => a + x.charge, 0)),
     notes: isOwner ? (s.notes || []).slice().reverse() : [],
     customers: isOwner ? (s.customers || []).slice().reverse() : [],
-    expenses: isOwner ? expenses.slice().reverse() : [], expensesTotal,
+    expenses: expenses.slice().reverse().map((e) => (isOwner ? e : { id: e.id, amount: e.amount, date: e.date })), expensesTotal,
     closings: isOwner ? (s.closings || []).slice().reverse().slice(0, 60) : [],
     totals: { totalIn, spent, profit: round2(totalIn - spent - expensesTotal), stockValue: round2(stockValue),
       count: s.sales.length, alerts: products.filter((p) => p.status !== "OK").length }
@@ -306,7 +357,7 @@ app.post("/api/stores/:id/products", ownerOnly, async (req, res) => {
   if (!name || !(qtyArrived > 0)) return res.status(400).json({ error: "Name and quantity required" });
   const photo = await shrinkPhoto(req.body.photo);
   if (photo === null) return res.status(400).json({ error: "Photo too large or unsupported. Use a JPG/PNG photo." });
-  const now = new Date().toISOString();
+  const now = nowISO();
   const p = { id: uid(), name, photo: photo || "", qtyArrived: round2(qtyArrived),
     costPrice: Number(costPrice) || 0, sellPrice: Number(sellPrice) || 0, createdAt: now,
     purchases: [{ id: uid(), qty: round2(qtyArrived), costPrice: Number(costPrice) || 0, supplier: (supplier || "").trim(), date: now, paidFrom: (req.body.paidFrom === "BANK" ? "BANK" : "CASH") }] };
@@ -343,7 +394,7 @@ app.post("/api/stores/:id/products/:pid/restock", ownerOnly, async (req, res) =>
   if (req.body.sellPrice) p.sellPrice = Number(req.body.sellPrice);
   p.purchases = p.purchases || [];
   p.purchases.push({ id: uid(), qty, costPrice: req.body.costPrice ? Number(req.body.costPrice) : p.costPrice,
-    supplier: (req.body.supplier || "").trim(), date: new Date().toISOString(),
+    supplier: (req.body.supplier || "").trim(), date: nowISO(),
     paidFrom: (req.body.paidFrom === "BANK" ? "BANK" : "CASH") });
   await saveDB();
   res.json({ ok: true });
@@ -370,8 +421,9 @@ app.post("/api/stores/:id/sales", storeAuth, async (req, res) => {
   if (qty > remaining) return res.status(400).json({ error: `Only ${remaining} left in stock` });
   const amt = amount !== undefined && amount !== "" ? Number(amount) : round2(p.sellPrice * qty);
   const sale = { id: uid(), productId: p.id, productName: p.name, qty, amount: amt, costPrice: p.costPrice,
-    profit: round2(amt - qty * p.costPrice), worker: String(worker).trim(), date: new Date().toISOString() };
+    profit: round2(amt - qty * p.costPrice), worker: String(worker).trim(), date: nowISO() };
   req.store.sales.push(sale);
+  req.store.sales.sort((a, b) => a.date.localeCompare(b.date));
   await saveDB();
   res.json({ id: sale.id });
 });
@@ -384,7 +436,7 @@ app.delete("/api/stores/:id/sales/:sid", ownerAuth, async (req, res) => {
   const reason = String(req.body.reason || "").trim();
   if (!reason) return res.status(400).json({ error: "A reason is required (for the corrections log)." });
   s.corrections = s.corrections || [];
-  s.corrections.push({ id: uid(), type: "SALE REMOVED", date: new Date().toISOString(), by: "OWNER", reason,
+  s.corrections.push({ id: uid(), type: "SALE REMOVED", date: nowISO(), by: "OWNER", reason,
     details: sale.qty + " x " + sale.productName + " - " + sale.amount + " (recorded " + sale.date + " by " + (sale.worker || "-") + ")" });
   s.sales = s.sales.filter((x) => x.id !== req.params.sid);
   await saveDB();
@@ -398,7 +450,7 @@ app.post("/api/stores/:id/debts", storeAuth, async (req, res) => {
   if (!customer) return res.status(400).json({ error: "Customer name is required." });
   if (!(amount > 0)) return res.status(400).json({ error: "Amount is required." });
   const d = { id: uid(), customer, amount, note: String(req.body.note || "").trim(),
-    worker: String(req.body.worker || "").trim(), date: new Date().toISOString(), paid: false };
+    worker: String(req.body.worker || "").trim(), date: nowISO(), paid: false };
   req.store.debts = req.store.debts || [];
   req.store.debts.push(d);
   await saveDB();
@@ -410,7 +462,7 @@ app.put("/api/stores/:id/debts/:did/pay", storeAuth, async (req, res) => {
   if (!d) return res.status(404).json({ error: "Debt not found" });
   if (!d.paid) {
     d.paid = true;
-    d.paidDate = new Date().toISOString();
+    d.paidDate = nowISO();
     d.paidBy = String(req.body.worker || "").trim();
     await saveDB();
   }
@@ -425,7 +477,7 @@ app.delete("/api/stores/:id/debts/:did", ownerAuth, async (req, res) => {
   const reason = String(req.body.reason || "").trim();
   if (!reason) return res.status(400).json({ error: "A reason is required (for the corrections log)." });
   s.corrections = s.corrections || [];
-  s.corrections.push({ id: uid(), type: "DEBT REMOVED", date: new Date().toISOString(), by: "OWNER", reason,
+  s.corrections.push({ id: uid(), type: "DEBT REMOVED", date: nowISO(), by: "OWNER", reason,
     details: d.customer + " - " + d.amount + (d.paid ? " (was paid)" : " (UNPAID)") });
   s.debts = s.debts.filter((x) => x.id !== req.params.did);
   await saveDB();
@@ -438,7 +490,7 @@ app.post("/api/stores/:id/expenses", ownerOnly, async (req, res) => {
   const reason = String(req.body.reason || "").trim();
   if (!(amount > 0)) return res.status(400).json({ error: "Amount is required." });
   if (!reason) return res.status(400).json({ error: "Reason is required (e.g. transport, fuel, rent)." });
-  const e = { id: uid(), amount, reason, date: new Date().toISOString(), by: "OWNER",
+  const e = { id: uid(), amount, reason, date: nowISO(), by: "OWNER",
     paidFrom: (req.body.paidFrom === "BANK" ? "BANK" : "CASH") };
   req.store.expenses = req.store.expenses || [];
   req.store.expenses.push(e);
@@ -454,7 +506,7 @@ app.delete("/api/stores/:id/expenses/:eid", ownerAuth, async (req, res) => {
   const reason = String(req.body.reason || "").trim();
   if (!reason) return res.status(400).json({ error: "A reason is required (for the corrections log)." });
   s.corrections = s.corrections || [];
-  s.corrections.push({ id: uid(), type: "EXPENSE REMOVED", date: new Date().toISOString(), by: "OWNER", reason,
+  s.corrections.push({ id: uid(), type: "EXPENSE REMOVED", date: nowISO(), by: "OWNER", reason,
     details: e.reason + " - " + e.amount });
   s.expenses = s.expenses.filter((x) => x.id !== req.params.eid);
   await saveDB();
@@ -465,13 +517,13 @@ app.delete("/api/stores/:id/expenses/:eid", ownerAuth, async (req, res) => {
 app.post("/api/stores/:id/closing", storeAuth, async (req, res) => {
   const counted = Number(req.body.counted);
   if (!(counted >= 0)) return res.status(400).json({ error: "Counted amount is required." });
-  const today = new Date().toISOString().slice(0, 10);
+  const today = nowISO().slice(0, 10);
   const salesSum = req.store.sales.filter((x) => x.date.slice(0, 10) === today).reduce((a, x) => a + x.amount, 0);
   const posCash = (req.store.pos || []).filter((x) => x.date.slice(0, 10) === today)
     .reduce((a, x) => a + (x.type === "TRANSFER" ? x.total : -x.amount), 0);
   const expected = round2(salesSum + posCash);
   const difference = round2(counted - expected);
-  const c = { id: uid(), date: new Date().toISOString(), day: today, expected, counted, difference,
+  const c = { id: uid(), date: nowISO(), day: today, expected, counted, difference,
     worker: String(req.body.worker || "").trim() };
   req.store.closings = req.store.closings || [];
   req.store.closings.push(c);
@@ -484,7 +536,7 @@ app.post("/api/stores/:id/notes", storeAuth, async (req, res) => {
   const text = String(req.body.text || "").trim();
   if (!text) return res.status(400).json({ error: "Say or type the message first." });
   if (text.length > 500) return res.status(400).json({ error: "Keep the note short (under 500 letters)." });
-  const n = { id: uid(), text, worker: String(req.body.worker || "").trim(), date: new Date().toISOString(), heard: false };
+  const n = { id: uid(), text, worker: String(req.body.worker || "").trim(), date: nowISO(), heard: false };
   req.store.notes = req.store.notes || [];
   req.store.notes.push(n);
   await saveDB();
@@ -517,7 +569,7 @@ app.post("/api/stores/:id/customers", ownerOnly, async (req, res) => {
     bust: String(req.body.bust || "").trim(), waist: String(req.body.waist || "").trim(),
     hip: String(req.body.hip || "").trim(), shoulder: String(req.body.shoulder || "").trim(),
     length: String(req.body.length || "").trim(), notes: String(req.body.notes || "").trim(),
-    date: new Date().toISOString() };
+    date: nowISO() };
   req.store.customers = req.store.customers || [];
   req.store.customers.push(c);
   await saveDB();
@@ -545,7 +597,7 @@ app.delete("/api/stores/:id/customers/:cid", ownerAuth, async (req, res) => {
 
 // ---------- OWNER MORNING REPORT (all stores, one screen) ----------
 app.get("/api/owner/report", ownerAuth, (req, res) => {
-  const today = new Date().toISOString().slice(0, 10);
+  const today = nowISO().slice(0, 10);
   const yest = new Date(Date.now() - 86400000).toISOString().slice(0, 10);
   let T = { todaySales: 0, todayProfit: 0, todayCount: 0, yestSales: 0, owed: 0, debtsTodayTotal: 0, expensesToday: 0, lowCount: 0, openNotes: 0, posChargesToday: 0 };
   const stores = db.stores.map((s) => {
@@ -587,7 +639,7 @@ app.post("/api/stores/:id/pos", storeAuth, async (req, res) => {
   const charge = Math.max(0, Number(req.body.charge) || 0);
   const t = { id: uid(), type, amount, charge, total: round2(amount + charge),
     note: String(req.body.note || "").trim(), worker: String(req.body.worker || "").trim(),
-    date: new Date().toISOString() };
+    date: nowISO() };
   req.store.pos = req.store.pos || [];
   req.store.pos.push(t);
   await saveDB();
@@ -602,7 +654,7 @@ app.delete("/api/stores/:id/pos/:pid", ownerAuth, async (req, res) => {
   const reason = String(req.body.reason || "").trim();
   if (!reason) return res.status(400).json({ error: "A reason is required (for the corrections log)." });
   s.corrections = s.corrections || [];
-  s.corrections.push({ id: uid(), type: "POS REMOVED", date: new Date().toISOString(), by: "OWNER", reason,
+  s.corrections.push({ id: uid(), type: "POS REMOVED", date: nowISO(), by: "OWNER", reason,
     details: t.type + " " + t.amount + " (charge " + t.charge + ") - " + (t.worker || "-") });
   s.pos = s.pos.filter((x) => x.id !== req.params.pid);
   await saveDB();
@@ -621,7 +673,8 @@ app.get("/api/stores/:id/day",  (req, res) => {
   const debtsAll = s.debts || [];
   const debtsAdded = debtsAll.filter((d) => d.date.slice(0, 10) === day);
   const debtsPaid = debtsAll.filter((d) => d.paid && (d.paidDate || "").slice(0, 10) === day);
-  const expenses = (s.expenses || []).filter((e) => e.date.slice(0, 10) === day);
+  const expenses = (s.expenses || []).filter((e) => e.date.slice(0, 10) === day)
+    .map((e) => (isOwner ? e : { id: e.id, amount: e.amount, date: e.date }));
   const closings = (s.closings || []).filter((c) => c.day === day);
   const corrections = isOwner ? (s.corrections || []).filter((c) => c.date.slice(0, 10) === day) : [];
   const pos = (s.pos || []).filter((x) => x.date.slice(0, 10) === day).sort((a, b) => b.date.localeCompare(a.date));
@@ -657,9 +710,10 @@ app.post("/api/stores/:id/handovers", storeAuth, async (req, res) => {
   const amount = Number(req.body.amount);
   if (!(amount > 0)) return res.status(400).json({ error: "Amount given to owner is required." });
   const h = { id: uid(), amount, note: String(req.body.note || "").trim(),
-    worker: String(req.body.worker || "").trim(), date: new Date().toISOString() };
+    worker: String(req.body.worker || "").trim(), date: nowISO() };
   req.store.handovers = req.store.handovers || [];
   req.store.handovers.push(h);
+  req.store.handovers.sort((a, b) => a.date.localeCompare(b.date));
   await saveDB();
   res.json({ id: h.id });
 });
@@ -672,7 +726,7 @@ app.delete("/api/stores/:id/handovers/:hid", ownerAuth, async (req, res) => {
   const reason = String(req.body.reason || "").trim();
   if (!reason) return res.status(400).json({ error: "A reason is required (for the corrections log)." });
   s.corrections = s.corrections || [];
-  s.corrections.push({ id: uid(), type: "HANDOVER REMOVED", date: new Date().toISOString(), by: "OWNER", reason,
+  s.corrections.push({ id: uid(), type: "HANDOVER REMOVED", date: nowISO(), by: "OWNER", reason,
     details: h.worker + " gave " + h.amount + " to owner on " + h.date });
   s.handovers = s.handovers.filter((x) => x.id !== req.params.hid);
   await saveDB();
@@ -686,7 +740,7 @@ app.put("/api/stores/:id/calibrate", ownerAuth, async (req, res) => {
   const cash = Number(req.body.cash), bank = Number(req.body.bank);
   if (!(cash >= 0) || isNaN(cash) || !(bank >= 0) || isNaN(bank))
     return res.status(400).json({ error: "Type both amounts (0 is allowed)." });
-  const now = new Date().toISOString();
+  const now = nowISO();
   const before = (arr, val) => round2((arr || []).filter((x) => (x.date || "") <= now).reduce((a, x) => a + val(x), 0));
   const salesB = before(s.sales, (x) => x.amount);
   const repayB = before((s.debts || []).filter((d) => d.paid), (x) => x.amount);
@@ -770,7 +824,7 @@ app.delete("/api/stores/:id/products/:pid/purchases/:bid", ownerAuth, async (req
   p.qtyArrived = round2(Number(p.qtyArrived) - b.qty);
   p.purchases = p.purchases.filter((x) => x.id !== req.params.bid);
   s.corrections = s.corrections || [];
-  s.corrections.push({ id: uid(), type: "PURCHASE REMOVED", date: new Date().toISOString(), by: "OWNER", reason,
+  s.corrections.push({ id: uid(), type: "PURCHASE REMOVED", date: nowISO(), by: "OWNER", reason,
     details: p.name + ": " + b.qty + " @ " + b.costPrice + " (" + b.date + ")" });
   await saveDB();
   res.json({ ok: true });
