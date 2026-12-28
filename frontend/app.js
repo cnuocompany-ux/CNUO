@@ -2,7 +2,7 @@
 // v25: instant product adding (phone-side photo shrink + queue + clear form)
 // v21: OFFLINE OUTBOX — save sales/debts on phone when no network, auto-send when back
 // v19: comma-numbers fix (10,000) + voice assistant AMARA + picker + halves + corrections
-let API = localStorage.getItem("apiUrl") || "cnuo-production.up.railway.app";
+let API = localStorage.getItem("apiUrl") || "https://cnuo-production.up.railway.app";
 let ownerToken = localStorage.getItem("ownerToken") || "";
 let storeToken = localStorage.getItem("storeToken") || "";
 let storeId = localStorage.getItem("storeId") || "";
@@ -522,10 +522,10 @@ function renderSetup(msg = "") {
     <div class="topbar"><h1>🏪 My Stores Manager</h1></div>
     <div class="card">
       <h2>Welcome! One-time setup</h2>
-      <p class="small">Paste the web address (URL) of your backend from Render.</p>
+      <p class="small">Paste the web address (URL) of your backend.</p>
       ${msg ? `<div class="msg msg-error">${esc(msg)}</div>` : ""}
-      <label>Backend URL from Render</label>
-      <input id="setupUrl" placeholder="https://your-app.onrender.com" />
+      <label>Backend URL</label>
+      <input id="setupUrl" placeholder="https://cnuo-production.up.railway.app" />
       <button class="btn btn-primary btn-block" onclick="saveSetup()">Save & Continue</button>
     </div></div>`;
 }

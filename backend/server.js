@@ -36,7 +36,11 @@ const uid = () => crypto.randomBytes(8).toString("hex");
 const round2 = (x) => Math.round(Number(x || 0) * 100) / 100;
 
 async function loadDB() {
+  // Railway wipes local files on every deploy, so a database is required there.
+  if (!MONGO_URL && process.env.RAILWAY_ENVIRONMENT) throw new Error("MONGO_URL is not set");
   await connectMongo();
+  // Never start empty when a database is configured but unreachable.
+  if (MONGO_URL && !mongoCol) throw new Error("Cannot connect to MongoDB");
   if (mongoCol) {
     try {
       const meta = await mongoCol.findOne({ _id: "meta" });
@@ -67,7 +71,7 @@ async function loadDB() {
         lowStockDefault: (meta && meta.lowStockDefault) || 5,
         stores
       };
-    } catch (e) { console.error("Mongo load failed:", e.message); }
+    } catch (e) { throw new Error("Mongo load failed: " + e.message); }
   }
   if (fs.existsSync(DATA_FILE)) return JSON.parse(fs.readFileSync(DATA_FILE, "utf8"));
   return { ownerPassword: hash("owner123"), lowStockDefault: 5, stores: [] };
@@ -82,11 +86,6 @@ async function saveDB() {
         { $set: { ownerPassword: db.ownerPassword, lowStockDefault: db.lowStockDefault } }, { upsert: true });
       for (const s of db.stores) {
         await mongoCol.updateOne({ _id: "store:" + s.id }, { $set: { data: s } }, { upsert: true });
-      }
-      const existing = await mongoCol.find({ _id: { $regex: /^store:/ } }).project({ _id: 1 }).toArray();
-      for (const d of existing) {
-        const sid = d._id.replace("store:", "");
-        if (!db.stores.find((s) => s.id === sid)) await mongoCol.deleteOne({ _id: d._id });
       }
     };
     try { await doSave(); }
@@ -777,7 +776,9 @@ app.delete("/api/stores/:id/products/:pid/purchases/:bid", ownerAuth, async (req
   res.json({ ok: true });
 });
 
-app.get("/", (req, res) => res.send("CNUO API running - CNUO Stores Manager"));
+// ---------- WEBSITE ----------
+app.use("/frontend", express.static(path.join(__dirname, "..", "frontend")));
+app.get("/", (req, res) => res.redirect("/frontend/"));
 
 // ---------- START ----------
 let db;
@@ -789,12 +790,11 @@ loadDB().then(async (loaded) => {
     for (const p of s.products || []) {
       if (p.photo && p.photo.length > 120 * 1024) {
         const shrunk = await shrinkPhoto(p.photo);
-        if (shrunk && shrunk.length <= 120 * 1024) p.photo = shrunk; else p.photo = "";
-        touched = true; fixed++;
+        if (shrunk && shrunk.length < p.photo.length) { p.photo = shrunk; touched = true; fixed++; } // otherwise keep the original
       }
     }
     if (touched) s.photosAt = Date.now();
   }
   if (fixed) { console.log("Old photos fixed:", fixed); await saveDB(); }
   app.listen(PORT, () => console.log("Server running on port " + PORT));
-});
+}).catch((e) => { console.error("Startup failed:", e.message); process.exit(1); });
