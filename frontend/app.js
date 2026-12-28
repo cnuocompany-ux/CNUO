@@ -2,10 +2,33 @@
 // v25: instant product adding (phone-side photo shrink + queue + clear form)
 // v21: OFFLINE OUTBOX — save sales/debts on phone when no network, auto-send when back
 // v19: comma-numbers fix (10,000) + voice assistant AMARA + picker + halves + corrections
-const RAILWAY_API = "https://cnuo-production.up.railway.app";
-// Phones set up with the old Render address move to Railway automatically.
-if (/onrender\.com/i.test(localStorage.getItem("apiUrl") || "")) localStorage.removeItem("apiUrl");
-let API = localStorage.getItem("apiUrl") || RAILWAY_API;
+// Two servers share one database. Railway is used first; Render takes over when Railway
+// cannot be reached, and phones go back to Railway by themselves.
+const BACKENDS = ["https://cnuo-production.up.railway.app", "https://cnuo.onrender.com"];
+localStorage.removeItem("apiUrl"); // replaces the old single-address setting
+const health = {}; // address -> { ok, at }
+async function timedFetch(url, opts, ms) {
+  const stop = new AbortController();
+  const timer = setTimeout(() => stop.abort(), ms);
+  try {
+    const r = await fetch(url, { ...opts, signal: stop.signal });
+    return { r, data: await r.json().catch((e) => { if (r.ok) throw e; return {}; }) };
+  } finally { clearTimeout(timer); }
+}
+async function usable(base) {
+  const h = health[base];
+  if (h && Date.now() - h.at < 30000) return h.ok;
+  let ok = false;
+  try {
+    const { r, data } = await timedFetch(base + "/api/rev", {}, 8000);
+    const known = localStorage.getItem("cnuo_db");
+    // a server connected to a different (or empty) database must never be used
+    ok = r.ok && !!data.db && (base === BACKENDS[0] || !known || known === data.db);
+    if (ok && (base === BACKENDS[0] || !known)) localStorage.setItem("cnuo_db", data.db);
+  } catch (e) {}
+  health[base] = { ok, at: Date.now() };
+  return ok;
+}
 let ownerToken = localStorage.getItem("ownerToken") || "";
 let storeToken = localStorage.getItem("storeToken") || "";
 let storeId = localStorage.getItem("storeId") || "";
@@ -416,19 +439,24 @@ async function send(path, opts = {}) {
   const headers = { "Content-Type": "application/json", ...opts.headers };
   if (ownerToken) headers["x-owner-token"] = ownerToken;
   if (storeToken) headers["x-store-token"] = storeToken;
-  const stop = new AbortController();
-  const timer = setTimeout(() => stop.abort(), 30000);
-  let r, data;
-  try {
-    r = await fetch(API + path, { ...opts, headers, signal: stop.signal });
-    data = await r.json();
-  } catch (e) {
-    if (!r || r.ok) throw Object.assign(new Error("No network"), { net: true });
-    data = {};
-  } finally { clearTimeout(timer); }
-  if (!r.ok) throw Object.assign(new Error(data.error || "Something went wrong"),
-    { status: r.status, net: r.status >= 500 || r.status === 408 || r.status === 429 });
-  return data;
+  const ms = opts.method && opts.method !== "GET" ? 30000 : 15000;
+  let failure = Object.assign(new Error("No network"), { net: true });
+  // re-sending a write to the other server is safe: its id is recorded once in the shared database
+  for (const base of BACKENDS) {
+    if (!(await usable(base))) continue;
+    try {
+      const { r, data } = await timedFetch(base + path, { ...opts, headers }, ms);
+      if (r.ok) return data;
+      const net = r.status >= 500 || r.status === 408;
+      failure = Object.assign(new Error(data.error || "Something went wrong"), { status: r.status, net: net || (r.status === 429 && !/\/login$/.test(path)) });
+      if (!net) throw failure;
+    } catch (e) {
+      if (e === failure && !e.net) throw e;
+      if (e !== failure) failure = Object.assign(new Error("No network"), { net: true });
+    }
+    health[base] = { ok: false, at: Date.now() };
+  }
+  throw failure;
 }
 
 // ---------- PHOTOS: load in background ----------
@@ -608,28 +636,6 @@ function voiceSale() {
   r.start();
 }
 
-// ================= SETUP =================
-function renderSetup(msg = "") {
-  app.innerHTML = `<div class="container">
-    <div class="topbar"><h1>🏪 My Stores Manager</h1></div>
-    <div class="card">
-      <h2>Welcome! One-time setup</h2>
-      <p class="small">Paste the web address (URL) of your backend.</p>
-      ${msg ? `<div class="msg msg-error">${esc(msg)}</div>` : ""}
-      <label>Backend URL</label>
-      <input id="setupUrl" placeholder="https://cnuo-production.up.railway.app" />
-      <button class="btn btn-primary btn-block" onclick="saveSetup()">Save & Continue</button>
-    </div></div>`;
-}
-async function saveSetup() {
-  let url = val("setupUrl").trim().replace(/\/+$/, "");
-  if (!url) return;
-  localStorage.setItem("apiUrl", url);
-  API = url;
-  try { await api("/api/stores"); renderHome(); }
-  catch (e) { renderSetup("Cannot reach that address. Check it and try again."); }
-}
-
 // ================= HOME =================
 async function renderHome(msg = "") {
   if (justQueued) { msg = QUEUED_MSG; justQueued = false; }
@@ -657,7 +663,7 @@ async function renderHome(msg = "") {
               <small>🔒 Staff & owner only</small>
             </div>`).join("")}
         </div>
-        ${stores.length === 0 ? `<div class="card"><p>No stores yet. Click <b>Owner login</b> first (password: <b>owner123</b>), then add your first store.</p></div>` : ""}
+        ${stores.length === 0 ? `<div class="card"><p>No stores yet. Click <b>Owner login</b> first, then add your first store.</p></div>` : ""}
       </div>
       <div id="homeForm"></div>
     </div>`;
@@ -675,8 +681,14 @@ function showOwnerLogin() {
 }
 async function doOwnerLogin() {
   try {
-    const r = await api("/api/owner/login", { method: "POST",
-      body: JSON.stringify({ password: val("ofPass") }) });
+    const password = val("ofPass");
+    let r = await api("/api/owner/login", { method: "POST", body: JSON.stringify({ password }) });
+    if (r.mustChange) {
+      const newPassword = prompt("The password owner123 is public. Type a NEW owner password (at least 8 characters):");
+      if (!newPassword) return;
+      r = await api("/api/owner/login", { method: "POST", body: JSON.stringify({ password, newPassword }) });
+      if (r.mustChange) throw new Error("Use at least 8 characters.");
+    }
     ownerToken = r.token; localStorage.setItem("ownerToken", ownerToken);
     renderHome();
   } catch (e) { document.getElementById("ofMsg").innerHTML = `<div class="msg msg-error">${esc(e.message)}</div>`; }
@@ -754,6 +766,7 @@ async function renderStore(id, tab = "sale", msg = "") {
   try {
     d = await api(`/api/stores/${id}`);
     lastRev = d.rev;
+    if (ownerToken && !d.isOwner) { ownerToken = ""; localStorage.removeItem("ownerToken"); }
     storeCache[id] = d;
     try { localStorage.setItem("cnuo_cache_" + id, JSON.stringify(d)); } catch (e) {}
     setTimeout(syncOutbox, 300);
@@ -792,9 +805,9 @@ async function renderStore(id, tab = "sale", msg = "") {
   const productRow = (p, ownerView) => `<tr>
     <td>${photoCell(p)}</td>
     <td><b>${esc(p.name)}</b><br>
-      <span class="small">added: ${p.createdAt ? smartDate(p.createdAt) : "—"} · cost: ${money(p.costPrice)}</span><br>
+      <span class="small">added: ${p.createdAt ? smartDate(p.createdAt) : "—"} ${d.isOwner ? "· cost: " + money(p.costPrice) : ""}</span><br>
       ${(p.purchases || []).length === 0 ? `<span class="small" style="color:#555">no purchase records</span>` : (p.purchases || []).map((b) => `
-        <div class="small" style="color:#555">📥 ${smartDate(b.date)}: <b>${fmtQty(b.qty)}</b> @ ${money(b.costPrice)}${b.supplier ? " from " + esc(b.supplier) : ""}
+        <div class="small" style="color:#555">📥 ${smartDate(b.date)}: <b>${fmtQty(b.qty)}</b> ${d.isOwner ? "@ " + money(b.costPrice) : ""}${b.supplier ? " from " + esc(b.supplier) : ""}
         ${ownerView ? ` <button class="btn btn-red" style="padding:0 7px;font-size:0.72rem" onclick="doDeletePurchase('${ownerView === true ? "" : ownerView}','${p.id}','${b.id}',${b.qty})">✕</button>` : ""}</div>`).join("")}</td>
     <td>${fmtQty(p.qtyArrived)}</td><td>${fmtQty(p.sold)}</td><td><b>${fmtQty(p.remaining)}</b></td>
     <td>${badge(p.status)}</td><td>${money(p.sellPrice)}</td>
@@ -861,7 +874,7 @@ async function renderStore(id, tab = "sale", msg = "") {
       <h2>📅 Today</h2>
       <div class="stat-row">
         <div class="stat"><div class="num">${money(tMoney)}</div><div class="lbl">Today's money</div></div>
-        <div class="stat"><div class="num">${money(tProfit)}</div><div class="lbl">Today's profit</div></div>
+        ${d.isOwner ? `<div class="stat"><div class="num">${money(tProfit)}</div><div class="lbl">Today's profit</div></div>` : ""}
         <div class="stat"><div class="num">${tSales.length}</div><div class="lbl">Today's sales</div></div>
       </div>
 
@@ -1475,17 +1488,17 @@ async function loadDay(id) {
   let h = `<h3 style="margin-top:14px">${esc(smartDate(r.day + "T12:00:00"))} — summary</h3>
     <div class="stat-row">
       <div class="stat"><div class="num">${money(t.money)}</div><div class="lbl">Money in</div></div>
-      <div class="stat"><div class="num">${money(t.profit)}</div><div class="lbl">Profit</div></div>
+      ${t.profit === undefined ? "" : `<div class="stat"><div class="num">${money(t.profit)}</div><div class="lbl">Profit</div></div>`}
       <div class="stat"><div class="num">${money(t.expensesTotal)}</div><div class="lbl">Expenses</div></div>
       <div class="stat"><div class="num">${r.sales.length}</div><div class="lbl">Sales</div></div>
     </div>`;
   if (nothing) { h += "<p>Nothing was recorded on this day.</p>"; box.innerHTML = h; return; }
   if (r.sales.length) h += `<h3 style="margin-top:12px">Sales (${r.sales.length})</h3>
     <div style="overflow-x:auto"><table>
-      <tr><th>Time</th><th>Product</th><th>Qty</th><th>Amount</th><th>Profit</th><th>By</th></tr>
+      <tr><th>Time</th><th>Product</th><th>Qty</th><th>Amount</th>${t.profit === undefined ? "" : "<th>Profit</th>"}<th>By</th></tr>
       ${r.sales.map((s) => `<tr><td class="small">${smartTime(s.date)}</td><td>${esc(s.productName)}</td>
         <td>${fmtQty(s.qty)}</td><td>${money(s.amount)}</td>
-        <td style="color:${(s.amount - s.qty * (s.costPrice || 0)) >= 0 ? "#2e7d32" : "#c62828"}"><b>${money(s.amount - s.qty * (s.costPrice || 0))}</b></td>
+        ${t.profit === undefined ? "" : `<td style="color:${(s.amount - s.qty * (s.costPrice || 0)) >= 0 ? "#2e7d32" : "#c62828"}"><b>${money(s.amount - s.qty * (s.costPrice || 0))}</b></td>`}
         <td>${esc(s.worker || "—")}</td></tr>`).join("")}
     </table></div>`;
   if (r.debtsAdded.length) h += `<h3 style="margin-top:12px">🧾 Debts added (${money(t.debtsAddedTotal)})</h3>
@@ -1610,6 +1623,23 @@ async function doAddProduct(id) {
   if (btn) { btn.disabled = false; btn.textContent = "📦 Save product"; }
 }
 
+// ---------- PASSWORDS & STORE SETTINGS ----------
+async function doChangeOwnerPass() {
+  const box = document.getElementById("setMsg");
+  try {
+    const r = await api("/api/owner/password", { method: "POST", body: JSON.stringify({ newPassword: val("setOwnerPass") }) });
+    if (r.token) { ownerToken = r.token; localStorage.setItem("ownerToken", ownerToken); }
+    box.innerHTML = `<div class="msg msg-ok">${r.queued ? QUEUED_MSG : "Owner password changed ✅"}</div>`;
+  } catch (e) { box.innerHTML = `<div class="msg msg-error">${esc(e.message)}</div>`; }
+}
+async function doUpdateStore(id) {
+  try {
+    await api(`/api/stores/${id}`, { method: "PUT", body: JSON.stringify({
+      name: val("setName"), registeredName: val("setReg"), lowStock: Number(val("setLow")), newPassword: val("setPass") }) });
+    renderStore(id, "settings", "Settings saved ✅");
+  } catch (e) { document.getElementById("setMsg").innerHTML = `<div class="msg msg-error">${esc(e.message)}</div>`; }
+}
+
 // ---------- BACKUP ----------
 async function doBackup() {
   try {
@@ -1697,5 +1727,4 @@ async function renderReport() {
 }
 
 // ================= START =================
-if (!API) renderSetup();
-else renderHome();
+renderHome();
