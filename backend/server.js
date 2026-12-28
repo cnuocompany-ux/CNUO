@@ -5,6 +5,7 @@ const cors = require("cors");
 const crypto = require("crypto");
 const fs = require("fs");
 const path = require("path");
+const { AsyncLocalStorage } = require("async_hooks");
 const { MongoClient } = require("mongodb");
 const Jimp = require("jimp");
 
@@ -12,7 +13,76 @@ process.env.TZ = "Africa/Lagos";
 
 const app = express();
 app.use(cors());
+app.set("trust proxy", 1);
+app.disable("x-powered-by");
+app.use((req, res, next) => {
+  res.set({ "X-Content-Type-Options": "nosniff", "X-Frame-Options": "DENY", "Referrer-Policy": "no-referrer",
+    "Strict-Transport-Security": "max-age=31536000" });
+  next();
+});
+process.on("unhandledRejection", (e) => console.error("Request failed:", e && e.message));
 app.use(express.json({ limit: "25mb" }));
+
+// ---------- SAVE ONCE, NEVER TWICE ----------
+// Every write carries an id from the phone. The id is stored together with the
+// record, so a re-send (bad network, double tap) never records a second time.
+const writeContext = new AsyncLocalStorage();
+const nowISO = () => (writeContext.getStore() || {}).at || new Date().toISOString();
+const replies = new Map();
+let saveFailed = false;
+const NOT_SAVED = { error: "Not saved yet - it will be sent again." };
+
+function markDone() {
+  const ctx = writeContext.getStore();
+  if (!ctx || !ctx.rid) return;
+  const s = ctx.storeId ? db.stores.find((x) => x.id === ctx.storeId) : db.stores[db.stores.length - 1];
+  if (!s) return;
+  s.done = s.done || [];
+  if (!s.done.includes(ctx.rid)) s.done.push(ctx.rid);
+  if (s.done.length > 3000) s.done = s.done.slice(-3000);
+}
+
+app.use("/api", async (req, res, next) => {
+  const write = !["GET", "HEAD", "OPTIONS"].includes(req.method);
+  let release, releaseDb, timer;
+  const done = async () => {
+    if (!release) return;
+    const r = release, d = releaseDb; release = null;
+    clearTimeout(timer);
+    if (d) await d();
+    r();
+  };
+  try {
+    release = await localLock();
+    if (write) releaseDb = await dbLock();
+    await refresh();
+  } catch (e) {
+    console.error("Database unavailable:", e.message);
+    await done();
+    return res.status(503).json(NOT_SAVED);
+  }
+  if (!write) { await done(); return next(); }
+
+  timer = setTimeout(done, LOCK_MS);
+  res.on("finish", done);
+  const send = res.json.bind(res);
+  const rid = String(req.headers["x-request-id"] || "").slice(0, 64);
+  const t = Date.parse(req.headers["x-recorded-at"]);
+  const at = t <= Date.now() + 60000 && t > Date.now() - 60 * 86400000 ? new Date(t).toISOString() : "";
+  res.json = (body) => {
+    if (res.statusCode < 400 && saveFailed) { res.status(503); body = NOT_SAVED; }
+    else if (rid && res.statusCode < 400) {
+      replies.set(rid, body);
+      if (replies.size > 1000) replies.delete(replies.keys().next().value);
+    }
+    saveFailed = false;
+    done();
+    return send(body);
+  };
+  if (rid && db.stores.some((s) => (s.done || []).includes(rid))) return res.json(replies.get(rid) || { ok: true });
+  const m = req.path.match(/^\/stores\/([^/]+)/);
+  writeContext.run({ rid, at, storeId: m && m[1] }, next);
+});
 
 const DATA_FILE = path.join(__dirname, "data.json");
 const PORT = process.env.PORT || 3000;
@@ -24,7 +94,7 @@ let mongoCol = null;
 async function connectMongo() {
   if (!MONGO_URL) return;
   try {
-    mongoClient = new MongoClient(MONGO_URL, { serverSelectionTimeoutMS: 8000 });
+    mongoClient = new MongoClient(MONGO_URL, { serverSelectionTimeoutMS: 8000, socketTimeoutMS: 20000 });
     await mongoClient.connect();
     mongoCol = mongoClient.db("mystores").collection("app");
     console.log("Connected to MongoDB");
@@ -35,63 +105,104 @@ const hash = (s) => crypto.createHash("sha256").update(String(s)).digest("hex");
 const uid = () => crypto.randomBytes(8).toString("hex");
 const round2 = (x) => Math.round(Number(x || 0) * 100) / 100;
 
+async function readAll() {
+  const meta = (await mongoCol.findOne({ _id: "meta" })) || {};
+  const docs = await mongoCol.find({ _id: { $regex: /^store:/ } }).toArray();
+  return { ownerPassword: meta.ownerPassword || hash("owner123"), lowStockDefault: meta.lowStockDefault || 5,
+    rev: meta.rev || 0, secret: meta.secret, dbId: meta.dbId, stores: docs.map((d) => d.data) };
+}
+// pick up what another server saved since we last looked
+async function refresh() {
+  if (!mongoCol) return;
+  const meta = await mongoCol.findOne({ _id: "meta" }, { projection: { rev: 1 } });
+  if (((meta && meta.rev) || 0) !== db.rev) db = await readAll();
+}
+
+// ---------- TAKING TURNS: only one server writes at a time ----------
+const ME = crypto.randomBytes(8).toString("hex");
+const LOCK_MS = 30000;
+let queueTail = Promise.resolve();
+function localLock() {
+  let release;
+  const before = queueTail;
+  queueTail = new Promise((r) => { release = r; });
+  return before.then(() => release);
+}
+async function dbLock() {
+  if (!mongoCol) return async () => {};
+  for (const end = Date.now() + 15000; Date.now() < end; ) {
+    try {
+      await mongoCol.updateOne({ _id: "lock", $or: [{ owner: null }, { owner: ME }, { until: { $lt: Date.now() } }] },
+        { $set: { owner: ME, until: Date.now() + LOCK_MS } }, { upsert: true });
+      return async () => { try { await mongoCol.updateOne({ _id: "lock", owner: ME }, { $set: { owner: null } }); } catch (e) {} };
+    } catch (e) {
+      if (e.code !== 11000) throw e; // 11000 = another server holds it
+      await new Promise((r) => setTimeout(r, 150));
+    }
+  }
+  throw new Error("Database busy");
+}
+async function stillMyTurn() {
+  const r = await mongoCol.updateOne({ _id: "lock", owner: ME }, { $set: { until: Date.now() + LOCK_MS } });
+  if (!r.matchedCount) throw new Error("Lost the write turn");
+}
+
 async function loadDB() {
-  // Railway wipes local files on every deploy, so a database is required there.
-  if (!MONGO_URL && process.env.RAILWAY_ENVIRONMENT) throw new Error("MONGO_URL is not set");
+  // Hosted servers lose local files and must share one database.
+  if (!MONGO_URL && (process.env.RAILWAY_ENVIRONMENT || process.env.RENDER)) throw new Error("MONGO_URL is not set");
   await connectMongo();
   // Never start empty when a database is configured but unreachable.
   if (MONGO_URL && !mongoCol) throw new Error("Cannot connect to MongoDB");
   if (mongoCol) {
+    const release = await dbLock();
     try {
-      const meta = await mongoCol.findOne({ _id: "meta" });
-      const storeDocs = await mongoCol.find({ _id: { $regex: /^store:/ } }).toArray();
-      let stores = storeDocs.map((d) => d.data);
-      const old = await mongoCol.findOne({ _id: "main" });
+      // one-time settings shared by every server
+      const have = (await mongoCol.findOne({ _id: "meta" })) || {};
+      const set = {};
+      if (!have.secret) set.secret = crypto.randomBytes(32).toString("hex");
+      if (!have.dbId) set.dbId = uid();
+      // one-time merge of the old single-document format; running it again would bring back deleted stores
+      const old = !have.migrated && (await mongoCol.findOne({ _id: "main" }));
       if (old && old.data && Array.isArray(old.data.stores)) {
-        let added = 0;
         for (const s of old.data.stores) {
-          if (s && s.id && !stores.find((x) => x.id === s.id)) { stores.push(s); added++; }
+          if (s && s.id) await mongoCol.updateOne({ _id: "store:" + s.id }, { $setOnInsert: { data: s } }, { upsert: true });
         }
-        const migrated = {
-          ownerPassword: (meta && meta.ownerPassword) || old.data.ownerPassword || hash("owner123"),
-          lowStockDefault: (meta && meta.lowStockDefault) || old.data.lowStockDefault || 5,
-          stores
-        };
-        await mongoCol.updateOne({ _id: "meta" },
-          { $set: { ownerPassword: migrated.ownerPassword, lowStockDefault: migrated.lowStockDefault } }, { upsert: true });
-        for (const s of migrated.stores) {
-          await mongoCol.updateOne({ _id: "store:" + s.id }, { $set: { data: s } }, { upsert: true });
-        }
-        console.log("Merge complete:", added, "store(s)");
-        return migrated;
+        if (!have.ownerPassword && old.data.ownerPassword) set.ownerPassword = old.data.ownerPassword;
+        if (!have.lowStockDefault && old.data.lowStockDefault) set.lowStockDefault = old.data.lowStockDefault;
       }
-      console.log("Data loaded:", stores.length, "store(s)");
-      return {
-        ownerPassword: (meta && meta.ownerPassword) || hash("owner123"),
-        lowStockDefault: (meta && meta.lowStockDefault) || 5,
-        stores
-      };
-    } catch (e) { throw new Error("Mongo load failed: " + e.message); }
+      set.migrated = true;
+      await mongoCol.updateOne({ _id: "meta" }, { $set: set }, { upsert: true });
+      const loaded = await readAll();
+      console.log("Data loaded:", loaded.stores.length, "store(s)");
+      return loaded;
+    } finally { await release(); }
   }
-  if (fs.existsSync(DATA_FILE)) return JSON.parse(fs.readFileSync(DATA_FILE, "utf8"));
-  return { ownerPassword: hash("owner123"), lowStockDefault: 5, stores: [] };
+  const local = fs.existsSync(DATA_FILE) ? JSON.parse(fs.readFileSync(DATA_FILE, "utf8"))
+    : { ownerPassword: hash("owner123"), lowStockDefault: 5, stores: [] };
+  local.secret = local.secret || crypto.randomBytes(32).toString("hex");
+  local.dbId = local.dbId || uid();
+  return local;
 }
 
 async function saveDB() {
+  markDone();
   db.rev = Date.now(); // revision: tells every phone when data changed
   try { fs.writeFileSync(DATA_FILE, JSON.stringify(db, null, 2)); } catch (e) {}
   if (mongoCol) {
     const doSave = async () => {
+      await stillMyTurn();
+      // rev changes before and after, so other servers reload even if a save is cut short
       await mongoCol.updateOne({ _id: "meta" },
-        { $set: { ownerPassword: db.ownerPassword, lowStockDefault: db.lowStockDefault } }, { upsert: true });
+        { $set: { ownerPassword: db.ownerPassword, lowStockDefault: db.lowStockDefault, rev: db.rev - 1 } }, { upsert: true });
       for (const s of db.stores) {
         await mongoCol.updateOne({ _id: "store:" + s.id }, { $set: { data: s } }, { upsert: true });
       }
+      await mongoCol.updateOne({ _id: "meta" }, { $set: { rev: db.rev } });
     };
-    try { await doSave(); }
+    try { await doSave(); saveFailed = false; }
     catch (e) {
       console.error("Mongo save failed, retrying:", e.message);
-      try { await connectMongo(); if (mongoCol) await doSave(); } catch (e2) { console.error("Mongo save failed again:", e2.message); }
+      try { await doSave(); saveFailed = false; } catch (e2) { saveFailed = true; console.error("Mongo save failed again:", e2.message); }
     }
   }
 }
@@ -114,24 +225,55 @@ async function shrinkPhoto(dataUrl) {
   } catch (e) { console.error("Photo error:", e.message); return null; }
 }
 
-const ownerTokens = new Set();
-const storeTokens = {};
+// Signed logins: valid on every server sharing the database, and cancelled by a password change.
+const TOKEN_MS = 30 * 86400000;
+const signature = (kind, id, exp, pass) => crypto.createHmac("sha256", db.secret).update([kind, id, exp, pass].join("|")).digest("hex");
+function makeToken(kind, id, pass) {
+  const exp = Date.now() + TOKEN_MS;
+  return [kind, id, exp, signature(kind, id, exp, pass)].join(".");
+}
+function readToken(token, kind) {
+  const [k, id, exp, sig] = String(token || "").split(".");
+  if (k !== kind || !(Number(exp) > Date.now())) return null;
+  const pass = kind === "owner" ? db.ownerPassword : (db.stores.find((s) => s.id === id) || {}).password;
+  if (!pass) return null;
+  const good = Buffer.from(signature(k, id, exp, pass)), got = Buffer.from(sig || "");
+  return good.length === got.length && crypto.timingSafeEqual(good, got) ? id : null;
+}
+const isOwnerToken = (t) => readToken(t, "owner") !== null;
+const storeOfToken = (t) => readToken(t, "store");
+
+// slow down password guessing
+const failures = new Map();
+function tooManyTries(req, res, target) {
+  const key = req.ip + "|" + target, f = failures.get(key);
+  if (!f || Date.now() - f.first > 15 * 60000) return false;
+  if (f.count < 10) return false;
+  res.status(429).json({ error: "Too many wrong passwords. Wait 15 minutes." });
+  return true;
+}
+function wrongTry(req, target) {
+  if (failures.size > 10000) failures.clear();
+  const key = req.ip + "|" + target, f = failures.get(key);
+  if (!f || Date.now() - f.first > 15 * 60000) failures.set(key, { first: Date.now(), count: 1 });
+  else f.count++;
+}
 
 function ownerAuth(req, res, next) {
-  if (ownerTokens.has(req.headers["x-owner-token"])) return next();
+  if (isOwnerToken(req.headers["x-owner-token"])) return next();
   res.status(401).json({ error: "Owner login required" });
 }
 function storeAuth(req, res, next) {
-  const t = req.headers["x-store-token"];
-  const sid = storeTokens[t];
-  const store = sid && db.stores.find((s) => s.id === sid);
+  const sid = storeOfToken(req.headers["x-store-token"]);
+  // the login must be for the store named in the address, never just any store
+  const store = sid && sid === req.params.id && db.stores.find((s) => s.id === sid);
   if (store) { req.store = store; return next(); }
-  res.status(401).json({ error: "Wrong password for this store" });
+  res.status(401).json({ error: "Please log in to this store again" });
 }
 function ownerOnly(req, res, next) {
   const s = getStore(req.params.id);
   if (!s) return res.status(404).json({ error: "Store not found" });
-  if (ownerTokens.has(req.headers["x-owner-token"])) { req.store = s; return next(); }
+  if (isOwnerToken(req.headers["x-owner-token"])) { req.store = s; return next(); }
   res.status(403).json({ error: "Only the owner can add or adjust goods" });
 }
 const getStore = (id) => db.stores.find((s) => s.id === id);
@@ -147,22 +289,37 @@ function withCalc(store) {
 }
 
 // ---------- OWNER AUTH ----------
-app.post("/api/owner/login", (req, res) => {
-  if (hash(req.body.password || "") === db.ownerPassword) {
-    const t = uid(); ownerTokens.add(t);
-    return res.json({ token: t });
+app.post("/api/owner/login", async (req, res) => {
+  if (tooManyTries(req, res, "owner")) return;
+  if (hash(req.body.password || "") !== db.ownerPassword) {
+    wrongTry(req, "owner");
+    return res.status(401).json({ error: "Wrong owner password" });
   }
-  res.status(401).json({ error: "Wrong owner password" });
+  // the factory password is public: it must be replaced before it opens anything
+  if (db.ownerPassword === hash("owner123")) {
+    const next = String(req.body.newPassword || "");
+    if (next.length < 8 || next === "owner123") return res.json({ mustChange: true });
+    db.ownerPassword = hash(next);
+    await saveDB();
+  }
+  res.json({ token: makeToken("owner", "owner", db.ownerPassword) });
 });
 
 app.post("/api/owner/password", ownerAuth, async (req, res) => {
-  if (!req.body.newPassword) return res.status(400).json({ error: "New password required" });
-  db.ownerPassword = hash(req.body.newPassword);
+  const next = String(req.body.newPassword || "");
+  if (next.length < 8 || next === "owner123") return res.status(400).json({ error: "Use at least 8 characters." });
+  db.ownerPassword = hash(next);
   await saveDB();
-  res.json({ ok: true });
+  res.json({ ok: true, token: makeToken("owner", "owner", db.ownerPassword) });
 });
 
-app.get("/api/export", ownerAuth, (req, res) => res.json(db));
+app.get("/api/export", ownerAuth, (req, res) => { const { secret, ...data } = db; res.json(data); });
+
+const staffProduct = ({ costPrice, purchases, ...p }) => ({ ...p, purchases: (purchases || []).map(({ id, qty, date }) => ({ id, qty, date })) });
+const staffSale = ({ costPrice, profit, ...x }) => x;
+
+// light check so phones can refresh quickly without downloading everything
+app.get("/api/rev", (req, res) => res.json({ rev: db.rev || 0, db: db.dbId }));
 
 // ---------- STORES ----------
 app.get("/api/stores", (req, res) => {
@@ -172,8 +329,8 @@ app.get("/api/stores", (req, res) => {
 app.get("/api/stores/:id", (req, res) => {
   const s = getStore(req.params.id);
   if (!s) return res.status(404).json({ error: "Store not found" });
-  const isOwner = ownerTokens.has(req.headers["x-owner-token"]);
-  const sid = storeTokens[req.headers["x-store-token"]];
+  const isOwner = isOwnerToken(req.headers["x-owner-token"]);
+  const sid = storeOfToken(req.headers["x-store-token"]);
   if (!isOwner && sid !== s.id) return res.status(401).json({ error: "Login required" });
   const products = withCalc(s).map((p) => { const { photo, ...rest } = p; return { ...rest, hasPhoto: !!photo }; });
   const totalIn = round2(s.sales.reduce((a, x) => a + x.amount, 0));
@@ -230,17 +387,18 @@ app.get("/api/stores/:id", (req, res) => {
     cashInTotal: round2(totalIn + debtsPaidTotal + posCashIn),
     cashOutTotal: round2(expensesTotal + posCashOut + handoversTotal),
     posCashNet: round2(posCashIn - posCashOut),
-    isOwner, products, sales: s.sales.slice().reverse(),
+    isOwner, products: isOwner ? products : products.map(staffProduct),
+    sales: s.sales.slice().reverse().map((x) => (isOwner ? x : staffSale(x))),
     corrections: isOwner ? (s.corrections || []).slice().reverse() : [],
     debts: unpaid, debtsPaid: paidDebts, owedTotal,
-    posToday: (() => { const t = new Date().toISOString().slice(0, 10); return (s.pos || []).filter((x) => x.date.slice(0, 10) === t).slice().reverse(); })(),
-    posChargesToday: round2((s.pos || []).filter((x) => x.date.slice(0, 10) === new Date().toISOString().slice(0, 10)).reduce((a, x) => a + x.charge, 0)),
+    posToday: (() => { const t = nowISO().slice(0, 10); return (s.pos || []).filter((x) => x.date.slice(0, 10) === t).slice().reverse(); })(),
+    posChargesToday: round2((s.pos || []).filter((x) => x.date.slice(0, 10) === nowISO().slice(0, 10)).reduce((a, x) => a + x.charge, 0)),
     posChargesAll: round2((s.pos || []).reduce((a, x) => a + x.charge, 0)),
     notes: isOwner ? (s.notes || []).slice().reverse() : [],
     customers: isOwner ? (s.customers || []).slice().reverse() : [],
-    expenses: isOwner ? expenses.slice().reverse() : [], expensesTotal,
+    expenses: expenses.slice().reverse().map((e) => (isOwner ? e : { id: e.id, amount: e.amount, date: e.date })), expensesTotal,
     closings: isOwner ? (s.closings || []).slice().reverse().slice(0, 60) : [],
-    totals: { totalIn, spent, profit: round2(totalIn - spent - expensesTotal), stockValue: round2(stockValue),
+    totals: { totalIn, ...(isOwner ? { spent, profit: round2(totalIn - spent - expensesTotal), stockValue: round2(stockValue) } : {}),
       count: s.sales.length, alerts: products.filter((p) => p.status !== "OK").length }
   });
 });
@@ -248,8 +406,8 @@ app.get("/api/stores/:id", (req, res) => {
 app.get("/api/stores/:id/photos", (req, res) => {
   const s = getStore(req.params.id);
   if (!s) return res.status(404).json({ error: "Store not found" });
-  const isOwner = ownerTokens.has(req.headers["x-owner-token"]);
-  const sid = storeTokens[req.headers["x-store-token"]];
+  const isOwner = isOwnerToken(req.headers["x-owner-token"]);
+  const sid = storeOfToken(req.headers["x-store-token"]);
   if (!isOwner && sid !== s.id) return res.status(401).json({ error: "Login required" });
   const photos = {};
   for (const p of s.products) if (p.photo) photos[p.id] = p.photo;
@@ -270,10 +428,9 @@ app.post("/api/stores", ownerAuth, async (req, res) => {
 app.post("/api/stores/:id/login", (req, res) => {
   const s = getStore(req.params.id);
   if (!s) return res.status(404).json({ error: "Store not found" });
-  if (hash(req.body.password || "") === s.password) {
-    const t = uid(); storeTokens[t] = s.id;
-    return res.json({ token: t });
-  }
+  if (tooManyTries(req, res, s.id)) return;
+  if (hash(req.body.password || "") === s.password) return res.json({ token: makeToken("store", s.id, s.password) });
+  wrongTry(req, s.id);
   res.status(401).json({ error: "Wrong password for this store" });
 });
 
@@ -287,7 +444,6 @@ app.put("/api/stores/:id", ownerAuth, async (req, res) => {
   if (lowStock !== undefined) s.lowStock = Number(lowStock);
   if (newPassword) {
     s.password = hash(newPassword);
-    for (const [t, sid] of Object.entries(storeTokens)) if (sid === s.id) delete storeTokens[t];
   }
   await saveDB();
   res.json({ ok: true });
@@ -306,7 +462,7 @@ app.post("/api/stores/:id/products", ownerOnly, async (req, res) => {
   if (!name || !(qtyArrived > 0)) return res.status(400).json({ error: "Name and quantity required" });
   const photo = await shrinkPhoto(req.body.photo);
   if (photo === null) return res.status(400).json({ error: "Photo too large or unsupported. Use a JPG/PNG photo." });
-  const now = new Date().toISOString();
+  const now = nowISO();
   const p = { id: uid(), name, photo: photo || "", qtyArrived: round2(qtyArrived),
     costPrice: Number(costPrice) || 0, sellPrice: Number(sellPrice) || 0, createdAt: now,
     purchases: [{ id: uid(), qty: round2(qtyArrived), costPrice: Number(costPrice) || 0, supplier: (supplier || "").trim(), date: now, paidFrom: (req.body.paidFrom === "BANK" ? "BANK" : "CASH") }] };
@@ -343,7 +499,7 @@ app.post("/api/stores/:id/products/:pid/restock", ownerOnly, async (req, res) =>
   if (req.body.sellPrice) p.sellPrice = Number(req.body.sellPrice);
   p.purchases = p.purchases || [];
   p.purchases.push({ id: uid(), qty, costPrice: req.body.costPrice ? Number(req.body.costPrice) : p.costPrice,
-    supplier: (req.body.supplier || "").trim(), date: new Date().toISOString(),
+    supplier: (req.body.supplier || "").trim(), date: nowISO(),
     paidFrom: (req.body.paidFrom === "BANK" ? "BANK" : "CASH") });
   await saveDB();
   res.json({ ok: true });
@@ -351,6 +507,7 @@ app.post("/api/stores/:id/products/:pid/restock", ownerOnly, async (req, res) =>
 
 app.delete("/api/stores/:id/products/:pid", ownerAuth, async (req, res) => {
   const s = getStore(req.params.id);
+  if (!s) return res.status(404).json({ error: "Store not found" });
   s.products = s.products.filter((p) => p.id !== req.params.pid);
   s.sales = s.sales.filter((x) => x.productId !== req.params.pid);
   s.photosAt = Date.now();
@@ -370,8 +527,9 @@ app.post("/api/stores/:id/sales", storeAuth, async (req, res) => {
   if (qty > remaining) return res.status(400).json({ error: `Only ${remaining} left in stock` });
   const amt = amount !== undefined && amount !== "" ? Number(amount) : round2(p.sellPrice * qty);
   const sale = { id: uid(), productId: p.id, productName: p.name, qty, amount: amt, costPrice: p.costPrice,
-    profit: round2(amt - qty * p.costPrice), worker: String(worker).trim(), date: new Date().toISOString() };
+    profit: round2(amt - qty * p.costPrice), worker: String(worker).trim(), date: nowISO() };
   req.store.sales.push(sale);
+  req.store.sales.sort((a, b) => a.date.localeCompare(b.date));
   await saveDB();
   res.json({ id: sale.id });
 });
@@ -384,7 +542,7 @@ app.delete("/api/stores/:id/sales/:sid", ownerAuth, async (req, res) => {
   const reason = String(req.body.reason || "").trim();
   if (!reason) return res.status(400).json({ error: "A reason is required (for the corrections log)." });
   s.corrections = s.corrections || [];
-  s.corrections.push({ id: uid(), type: "SALE REMOVED", date: new Date().toISOString(), by: "OWNER", reason,
+  s.corrections.push({ id: uid(), type: "SALE REMOVED", date: nowISO(), by: "OWNER", reason,
     details: sale.qty + " x " + sale.productName + " - " + sale.amount + " (recorded " + sale.date + " by " + (sale.worker || "-") + ")" });
   s.sales = s.sales.filter((x) => x.id !== req.params.sid);
   await saveDB();
@@ -398,7 +556,7 @@ app.post("/api/stores/:id/debts", storeAuth, async (req, res) => {
   if (!customer) return res.status(400).json({ error: "Customer name is required." });
   if (!(amount > 0)) return res.status(400).json({ error: "Amount is required." });
   const d = { id: uid(), customer, amount, note: String(req.body.note || "").trim(),
-    worker: String(req.body.worker || "").trim(), date: new Date().toISOString(), paid: false };
+    worker: String(req.body.worker || "").trim(), date: nowISO(), paid: false };
   req.store.debts = req.store.debts || [];
   req.store.debts.push(d);
   await saveDB();
@@ -410,7 +568,7 @@ app.put("/api/stores/:id/debts/:did/pay", storeAuth, async (req, res) => {
   if (!d) return res.status(404).json({ error: "Debt not found" });
   if (!d.paid) {
     d.paid = true;
-    d.paidDate = new Date().toISOString();
+    d.paidDate = nowISO();
     d.paidBy = String(req.body.worker || "").trim();
     await saveDB();
   }
@@ -425,7 +583,7 @@ app.delete("/api/stores/:id/debts/:did", ownerAuth, async (req, res) => {
   const reason = String(req.body.reason || "").trim();
   if (!reason) return res.status(400).json({ error: "A reason is required (for the corrections log)." });
   s.corrections = s.corrections || [];
-  s.corrections.push({ id: uid(), type: "DEBT REMOVED", date: new Date().toISOString(), by: "OWNER", reason,
+  s.corrections.push({ id: uid(), type: "DEBT REMOVED", date: nowISO(), by: "OWNER", reason,
     details: d.customer + " - " + d.amount + (d.paid ? " (was paid)" : " (UNPAID)") });
   s.debts = s.debts.filter((x) => x.id !== req.params.did);
   await saveDB();
@@ -438,7 +596,7 @@ app.post("/api/stores/:id/expenses", ownerOnly, async (req, res) => {
   const reason = String(req.body.reason || "").trim();
   if (!(amount > 0)) return res.status(400).json({ error: "Amount is required." });
   if (!reason) return res.status(400).json({ error: "Reason is required (e.g. transport, fuel, rent)." });
-  const e = { id: uid(), amount, reason, date: new Date().toISOString(), by: "OWNER",
+  const e = { id: uid(), amount, reason, date: nowISO(), by: "OWNER",
     paidFrom: (req.body.paidFrom === "BANK" ? "BANK" : "CASH") };
   req.store.expenses = req.store.expenses || [];
   req.store.expenses.push(e);
@@ -454,7 +612,7 @@ app.delete("/api/stores/:id/expenses/:eid", ownerAuth, async (req, res) => {
   const reason = String(req.body.reason || "").trim();
   if (!reason) return res.status(400).json({ error: "A reason is required (for the corrections log)." });
   s.corrections = s.corrections || [];
-  s.corrections.push({ id: uid(), type: "EXPENSE REMOVED", date: new Date().toISOString(), by: "OWNER", reason,
+  s.corrections.push({ id: uid(), type: "EXPENSE REMOVED", date: nowISO(), by: "OWNER", reason,
     details: e.reason + " - " + e.amount });
   s.expenses = s.expenses.filter((x) => x.id !== req.params.eid);
   await saveDB();
@@ -465,13 +623,13 @@ app.delete("/api/stores/:id/expenses/:eid", ownerAuth, async (req, res) => {
 app.post("/api/stores/:id/closing", storeAuth, async (req, res) => {
   const counted = Number(req.body.counted);
   if (!(counted >= 0)) return res.status(400).json({ error: "Counted amount is required." });
-  const today = new Date().toISOString().slice(0, 10);
+  const today = nowISO().slice(0, 10);
   const salesSum = req.store.sales.filter((x) => x.date.slice(0, 10) === today).reduce((a, x) => a + x.amount, 0);
   const posCash = (req.store.pos || []).filter((x) => x.date.slice(0, 10) === today)
     .reduce((a, x) => a + (x.type === "TRANSFER" ? x.total : -x.amount), 0);
   const expected = round2(salesSum + posCash);
   const difference = round2(counted - expected);
-  const c = { id: uid(), date: new Date().toISOString(), day: today, expected, counted, difference,
+  const c = { id: uid(), date: nowISO(), day: today, expected, counted, difference,
     worker: String(req.body.worker || "").trim() };
   req.store.closings = req.store.closings || [];
   req.store.closings.push(c);
@@ -484,7 +642,7 @@ app.post("/api/stores/:id/notes", storeAuth, async (req, res) => {
   const text = String(req.body.text || "").trim();
   if (!text) return res.status(400).json({ error: "Say or type the message first." });
   if (text.length > 500) return res.status(400).json({ error: "Keep the note short (under 500 letters)." });
-  const n = { id: uid(), text, worker: String(req.body.worker || "").trim(), date: new Date().toISOString(), heard: false };
+  const n = { id: uid(), text, worker: String(req.body.worker || "").trim(), date: nowISO(), heard: false };
   req.store.notes = req.store.notes || [];
   req.store.notes.push(n);
   await saveDB();
@@ -517,7 +675,7 @@ app.post("/api/stores/:id/customers", ownerOnly, async (req, res) => {
     bust: String(req.body.bust || "").trim(), waist: String(req.body.waist || "").trim(),
     hip: String(req.body.hip || "").trim(), shoulder: String(req.body.shoulder || "").trim(),
     length: String(req.body.length || "").trim(), notes: String(req.body.notes || "").trim(),
-    date: new Date().toISOString() };
+    date: nowISO() };
   req.store.customers = req.store.customers || [];
   req.store.customers.push(c);
   await saveDB();
@@ -545,7 +703,7 @@ app.delete("/api/stores/:id/customers/:cid", ownerAuth, async (req, res) => {
 
 // ---------- OWNER MORNING REPORT (all stores, one screen) ----------
 app.get("/api/owner/report", ownerAuth, (req, res) => {
-  const today = new Date().toISOString().slice(0, 10);
+  const today = nowISO().slice(0, 10);
   const yest = new Date(Date.now() - 86400000).toISOString().slice(0, 10);
   let T = { todaySales: 0, todayProfit: 0, todayCount: 0, yestSales: 0, owed: 0, debtsTodayTotal: 0, expensesToday: 0, lowCount: 0, openNotes: 0, posChargesToday: 0 };
   const stores = db.stores.map((s) => {
@@ -587,7 +745,7 @@ app.post("/api/stores/:id/pos", storeAuth, async (req, res) => {
   const charge = Math.max(0, Number(req.body.charge) || 0);
   const t = { id: uid(), type, amount, charge, total: round2(amount + charge),
     note: String(req.body.note || "").trim(), worker: String(req.body.worker || "").trim(),
-    date: new Date().toISOString() };
+    date: nowISO() };
   req.store.pos = req.store.pos || [];
   req.store.pos.push(t);
   await saveDB();
@@ -602,7 +760,7 @@ app.delete("/api/stores/:id/pos/:pid", ownerAuth, async (req, res) => {
   const reason = String(req.body.reason || "").trim();
   if (!reason) return res.status(400).json({ error: "A reason is required (for the corrections log)." });
   s.corrections = s.corrections || [];
-  s.corrections.push({ id: uid(), type: "POS REMOVED", date: new Date().toISOString(), by: "OWNER", reason,
+  s.corrections.push({ id: uid(), type: "POS REMOVED", date: nowISO(), by: "OWNER", reason,
     details: t.type + " " + t.amount + " (charge " + t.charge + ") - " + (t.worker || "-") });
   s.pos = s.pos.filter((x) => x.id !== req.params.pid);
   await saveDB();
@@ -612,8 +770,8 @@ app.delete("/api/stores/:id/pos/:pid", ownerAuth, async (req, res) => {
 app.get("/api/stores/:id/day",  (req, res) => {
   const s = getStore(req.params.id);
   if (!s) return res.status(404).json({ error: "Store not found" });
-  const isOwner = ownerTokens.has(req.headers["x-owner-token"]);
-  const sid = storeTokens[req.headers["x-store-token"]];
+  const isOwner = isOwnerToken(req.headers["x-owner-token"]);
+  const sid = storeOfToken(req.headers["x-store-token"]);
   if (!isOwner && sid !== s.id) return res.status(401).json({ error: "Login required" });
   const day = String(req.query.d || "").slice(0, 10);
   if (!/^\d{4}-\d{2}-\d{2}$/.test(day)) return res.status(400).json({ error: "Pick a date first." });
@@ -621,18 +779,19 @@ app.get("/api/stores/:id/day",  (req, res) => {
   const debtsAll = s.debts || [];
   const debtsAdded = debtsAll.filter((d) => d.date.slice(0, 10) === day);
   const debtsPaid = debtsAll.filter((d) => d.paid && (d.paidDate || "").slice(0, 10) === day);
-  const expenses = (s.expenses || []).filter((e) => e.date.slice(0, 10) === day);
+  const expenses = (s.expenses || []).filter((e) => e.date.slice(0, 10) === day)
+    .map((e) => (isOwner ? e : { id: e.id, amount: e.amount, date: e.date }));
   const closings = (s.closings || []).filter((c) => c.day === day);
   const corrections = isOwner ? (s.corrections || []).filter((c) => c.date.slice(0, 10) === day) : [];
   const pos = (s.pos || []).filter((x) => x.date.slice(0, 10) === day).sort((a, b) => b.date.localeCompare(a.date));
   const posCash = round2(pos.reduce((a, x) => a + (x.type === "TRANSFER" ? x.total : -x.amount), 0));
   const posCharges = round2(pos.reduce((a, x) => a + x.charge, 0));
   const saleProfit = (x) => (x.profit !== undefined ? x.profit : round2(x.amount - (x.qty || 0) * (x.costPrice || 0)));
-  res.json({ day, sales, debtsAdded, debtsPaid, expenses, closings, corrections, pos,
+  res.json({ day, sales: isOwner ? sales : sales.map(staffSale), debtsAdded, debtsPaid, expenses, closings, corrections, pos,
     totals: {
       posCharges, posCash,
       money: round2(sales.reduce((a, x) => a + x.amount, 0)),
-      profit: round2(sales.reduce((a, x) => a + saleProfit(x), 0)),
+      profit: isOwner ? round2(sales.reduce((a, x) => a + saleProfit(x), 0)) : undefined,
       expensesTotal: round2(expenses.reduce((a, e) => a + e.amount, 0)),
       debtsAddedTotal: round2(debtsAdded.reduce((a, d) => a + d.amount, 0)),
       debtsPaidTotal: round2(debtsPaid.reduce((a, d) => a + d.amount, 0)) } });
@@ -657,9 +816,10 @@ app.post("/api/stores/:id/handovers", storeAuth, async (req, res) => {
   const amount = Number(req.body.amount);
   if (!(amount > 0)) return res.status(400).json({ error: "Amount given to owner is required." });
   const h = { id: uid(), amount, note: String(req.body.note || "").trim(),
-    worker: String(req.body.worker || "").trim(), date: new Date().toISOString() };
+    worker: String(req.body.worker || "").trim(), date: nowISO() };
   req.store.handovers = req.store.handovers || [];
   req.store.handovers.push(h);
+  req.store.handovers.sort((a, b) => a.date.localeCompare(b.date));
   await saveDB();
   res.json({ id: h.id });
 });
@@ -672,7 +832,7 @@ app.delete("/api/stores/:id/handovers/:hid", ownerAuth, async (req, res) => {
   const reason = String(req.body.reason || "").trim();
   if (!reason) return res.status(400).json({ error: "A reason is required (for the corrections log)." });
   s.corrections = s.corrections || [];
-  s.corrections.push({ id: uid(), type: "HANDOVER REMOVED", date: new Date().toISOString(), by: "OWNER", reason,
+  s.corrections.push({ id: uid(), type: "HANDOVER REMOVED", date: nowISO(), by: "OWNER", reason,
     details: h.worker + " gave " + h.amount + " to owner on " + h.date });
   s.handovers = s.handovers.filter((x) => x.id !== req.params.hid);
   await saveDB();
@@ -686,7 +846,7 @@ app.put("/api/stores/:id/calibrate", ownerAuth, async (req, res) => {
   const cash = Number(req.body.cash), bank = Number(req.body.bank);
   if (!(cash >= 0) || isNaN(cash) || !(bank >= 0) || isNaN(bank))
     return res.status(400).json({ error: "Type both amounts (0 is allowed)." });
-  const now = new Date().toISOString();
+  const now = nowISO();
   const before = (arr, val) => round2((arr || []).filter((x) => (x.date || "") <= now).reduce((a, x) => a + val(x), 0));
   const salesB = before(s.sales, (x) => x.amount);
   const repayB = before((s.debts || []).filter((d) => d.paid), (x) => x.amount);
@@ -770,7 +930,7 @@ app.delete("/api/stores/:id/products/:pid/purchases/:bid", ownerAuth, async (req
   p.qtyArrived = round2(Number(p.qtyArrived) - b.qty);
   p.purchases = p.purchases.filter((x) => x.id !== req.params.bid);
   s.corrections = s.corrections || [];
-  s.corrections.push({ id: uid(), type: "PURCHASE REMOVED", date: new Date().toISOString(), by: "OWNER", reason,
+  s.corrections.push({ id: uid(), type: "PURCHASE REMOVED", date: nowISO(), by: "OWNER", reason,
     details: p.name + ": " + b.qty + " @ " + b.costPrice + " (" + b.date + ")" });
   await saveDB();
   res.json({ ok: true });
@@ -784,6 +944,8 @@ app.get("/", (req, res) => res.redirect("/frontend/"));
 let db;
 loadDB().then(async (loaded) => {
   db = loaded;
+  const release = await dbLock();
+  await refresh();
   let fixed = 0;
   for (const s of db.stores) {
     let touched = false;
@@ -796,5 +958,6 @@ loadDB().then(async (loaded) => {
     if (touched) s.photosAt = Date.now();
   }
   if (fixed) { console.log("Old photos fixed:", fixed); await saveDB(); }
+  await release();
   app.listen(PORT, () => console.log("Server running on port " + PORT));
 }).catch((e) => { console.error("Startup failed:", e.message); process.exit(1); });

@@ -1,5 +1,5 @@
 // Service worker: makes the website installable like a real app + works offline
-const CACHE = "cnuo-stores-v1";
+const CACHE = "cnuo-stores-v2";
 
 self.addEventListener("install", (e) => {
   e.waitUntil(caches.open(CACHE).then((c) => c.addAll([
@@ -24,7 +24,9 @@ self.addEventListener("fetch", (e) => {
   // network first = always fresh code; cache = fallback when offline
   e.respondWith(
     fetch(e.request)
-      .then((res) => {
+      .then(async (res) => {
+        // a server that is down answers with an error page: show the saved copy instead
+        if (!res.ok) return (await caches.match(e.request)) || res;
         const copy = res.clone();
         caches.open(CACHE).then((c) => c.put(e.request, copy));
         return res;
